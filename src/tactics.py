@@ -1,6 +1,7 @@
 """Phase 3 - Homography san 18x9m, phan doi theo mau ao (CIE-Lab + K-Means), Voronoi coverage.
 
-python3 src/tactics.py   # self-check tren tran test (mak0QV2pk) bang nhan that
+python3 src/tactics.py         # self-check tren tran test (mak0QV2pk) bang nhan that
+python3 src/tactics.py video   # media cho README bang model da chon: demo mp4 + gif, panorama/radar du doan
 """
 import json
 from collections import defaultdict
@@ -11,7 +12,7 @@ import numpy as np
 from sklearn.cluster import KMeans
 
 from data_split import OUT
-from panorama import gt_boxes_global, index_frames, load_backgrounds, merge_seam_boxes, stitch
+from panorama import SEAMS, TILE, gt_boxes_global, index_frames, load_backgrounds, merge_seam_boxes, stitch
 
 COURT_W, COURT_H, CELL = 18.0, 9.0, 0.1
 DEAD_ZONE_M = 2.5          # o san cach moi nguoi phong thu > 2.5m = vung trong
@@ -19,6 +20,7 @@ LIBERO_TAU = 22.0          # khoang cach Lab toi tam doi > TAU => nghi libero (h
 ON_COURT = (-3.0, 21.0, -2.0, 11.0)  # x0, x1, y0, y1: san + vung giao bong, loai khan gia/ban huan luyen
 
 _CALIB = json.loads((OUT / "homography.json").read_text())
+TEAM_BGR = {"TEAM_LEFT": (255, 140, 40), "TEAM_RIGHT": (60, 60, 235)}
 
 
 def get_H(video_id):
@@ -168,6 +170,51 @@ def radar(state, scale=50, margin=3):
     return img
 
 
+def annotate(pano, boxes, state, real=None, draw_seams=True):
+    """Ve doi/Libero (tu state), trong tai, bong (tu boxes), tile nen (real=False) va seam len panorama BGR."""
+    vis = pano.copy()
+    for t, is_real in enumerate(real if real is not None else []):
+        if not is_real:
+            cv2.rectangle(vis, (t * TILE, 0), ((t + 1) * TILE - 1, TILE - 1), (0, 0, 0), 6)
+    for p in state["players"]:
+        x1, y1, x2, y2 = map(int, p["bbox_pano"])
+        col = (0, 255, 255) if p["is_libero"] else TEAM_BGR[p["team"]]
+        cv2.rectangle(vis, (x1, y1), (x2, y2), col, 3)
+        lbl = f"{'Libero' if p['is_libero'] else p['team'].split('_')[1]} ({p['voronoi_area_m2']:.0f}m2)"
+        cv2.putText(vis, lbl, (x1, max(20, y1 - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, col, 2)
+    for c, x1, y1, x2, y2, s in boxes:
+        if c == 1:
+            cv2.rectangle(vis, (int(x1), int(y1)), (int(x2), int(y2)), (0, 200, 255), 3)
+        elif c == 2:
+            cv2.rectangle(vis, (int(x1), int(y1)), (int(x2), int(y2)), (0, 0, 255), 3)
+            cv2.putText(vis, f"Ball {s:.2f}", (int(x1), max(20, int(y1) - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 255), 2)
+    if draw_seams:
+        for x in SEAMS:
+            cv2.line(vis, (x, 0), (x, vis.shape[0] - 1), (255, 255, 0), 1)
+    return vis
+
+
+def export_readme_figures(video="mak0QV2pk"):
+    """demo_panorama_pred.jpg + demo_radar_pred.jpg: frame cua tran test co nhieu tile that nhat, roi nhieu cau thu (GT)
+    nhat, box tu model da chon (pipeline.json) + seam merge + nguong theo lop."""
+    from detector import apply_conf, pipeline_config, predict_frame, weights
+    from data_split import DATA
+    from ultralytics import YOLO
+
+    cfg, frames, bg = pipeline_config(), index_frames(), load_backgrounds()
+    keys = [k for k in sorted(frames) if k[0] == video]
+    v, ts = max(keys, key=lambda k: (len(frames[k]), sum(b[0] == 0 for b in gt_boxes_global(*k, frames))))
+    tiles = {t: DATA / f"{s}.jpg" for t, s in frames[(v, ts)].items()}
+    model = YOLO(str(weights(cfg["model"])))
+    boxes = merge_seam_boxes(apply_conf(predict_frame(model, tiles, conf=min(cfg["conf_id"].values()),
+                                                      imgsz=cfg["imgsz"]), cfg["conf_id"]))
+    pano, real = stitch(v, ts, frames, bg)
+    state = analyze(v, ts, boxes, pano)
+    cv2.imwrite(str(OUT / "eval" / "demo_panorama_pred.jpg"), annotate(pano, boxes, state, real))
+    cv2.imwrite(str(OUT / "eval" / "demo_radar_pred.jpg"), radar(state))
+    print(f"OK -> artifacts/eval/demo_{{panorama,radar}}_pred.jpg ({v} @ {ts}s, model {cfg['model']})")
+
+
 def smooth_libero(players, votes):
     """Bo phieu theo track: moi doi toi da 1 Libero = nguoi co ty le phieu Libero cao nhat (> 50%)
     trong cua so gan day. Tranh co Libero nhay qua lai giua cac frame."""
@@ -197,6 +244,7 @@ def export_demo_video(
     from itertools import count
 
     from detector import _device, pipeline_config, weights
+    from PIL import Image
     from ultralytics import YOLO
 
     root = OUT.parent
@@ -215,13 +263,13 @@ def export_demo_video(
         str(out_path), cv2.VideoWriter_fourcc(*"mp4v"), fps, (W, H_top + H_bot)
     )
 
-    team_bgr = {"TEAM_LEFT": (255, 140, 40), "TEAM_RIGHT": (60, 60, 235)}
     corners = np.int32(_CALIB["output.mp4"]["img_pts"]).reshape((-1, 1, 2))
     ball_trail = deque(maxlen=14)
     untracked = count(-1, -1)                       # id am, duy nhat cho box ByteTrack chua xac nhan
     votes = defaultdict(lambda: deque(maxlen=15))   # ~0.5s lich su co Libero moi track
     flips = {"raw": 0, "smoothed": 0}               # so lan co Libero cua 1 track doi trang thai
     last = {"raw": {}, "smoothed": {}}
+    gif = []
 
     cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
     for fidx in range(start_frame, end_frame):
@@ -256,7 +304,7 @@ def export_demo_video(
         cv2.polylines(top, [corners], True, (255, 255, 255), 2, cv2.LINE_AA)
         for p in state["players"]:
             x1, y1, x2, y2 = map(int, p["bbox_pano"])
-            col = (0, 255, 255) if p["is_libero"] else team_bgr[p["team"]]
+            col = (0, 255, 255) if p["is_libero"] else TEAM_BGR[p["team"]]
             cv2.rectangle(top, (x1, y1), (x2, y2), col, 3)
             tag = f"{'Libero' if p['is_libero'] else p['team'].split('_')[1]} {p['voronoi_area_m2']:.0f}m2"
             cv2.putText(top, tag, (x1, max(22, y1 - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, col, 2, cv2.LINE_AA)
@@ -314,14 +362,20 @@ def export_demo_video(
         cv2.putText(bot, "Legend: [Blue] Team Left  [Red] Team Right  [Yellow] Libero  [Dark] Dead Zone >2.5m",
                     (hx, 455), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (175, 185, 195), 1, cv2.LINE_AA)
 
-        writer.write(np.vstack([top, bot]))
+        out = np.vstack([top, bot])
+        writer.write(out)
+        if (fidx - start_frame) % 3 == 0:   # gif README: 1/3 so frame, rong 640px (~6 MB)
+            gif.append(Image.fromarray(cv2.cvtColor(cv2.resize(out, (640, 640 * out.shape[0] // W),
+                                                                interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2RGB)))
         if (fidx - start_frame) % 45 == 0:
             print(f"Rendered frame {fidx}/{end_frame} ({ts:.1f}s) - {state['game_state']}")
 
     cap.release()
     writer.release()
+    gif_path = out_path.with_suffix(".gif")
+    gif[0].save(gif_path, save_all=True, append_images=gif[1:], duration=int(3000 / fps), loop=0, optimize=True)
     print(f"Libero flag flips per track: raw={flips['raw']} smoothed={flips['smoothed']}")
-    print(f"OK -> {out_path}")
+    print(f"OK -> {out_path}, {gif_path}")
     return out_path
 
 
@@ -331,6 +385,7 @@ if __name__ == "__main__":
         sf = int(sys.argv[2]) if len(sys.argv) > 2 else 135
         ef = int(sys.argv[3]) if len(sys.argv) > 3 else 405
         export_demo_video(start_frame=sf, end_frame=ef)
+        export_readme_figures()
         sys.exit(0)
     frames = index_frames()
     bg = load_backgrounds()

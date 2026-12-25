@@ -2,12 +2,18 @@
 
 ## Model selection (group val, 2 unseen matches)
 
-| Run | Base | imgsz | Precision | Recall | mAP@50 | mAP@50-95 | Ball AP@50 |
-|---|---|---|---|---|---|---|---|
-| group_split | yolo11s.pt | 768 | 0.888 | 0.865 | 0.890 | 0.469 | 0.719 |
-| group_s1024 | yolo11s.pt | 1024 | 0.883 | 0.827 | 0.885 | 0.488 | 0.712 |
-| group_s1280 **(selected)** | yolo11s.pt | 1280 | 0.900 | 0.892 | 0.897 | 0.468 | 0.751 |
-| group_m1024 | yolo11m.pt | 1024 | 0.827 | 0.837 | 0.867 | 0.452 | 0.754 |
+| Run | Base | imgsz | Epochs | Seed | Precision | Recall | mAP@50 | mAP@50-95 | Ball AP@50 |
+|---|---|---|---|---|---|---|---|---|---|
+| group_split | yolo11s.pt | 768 | 40 | 0 | 0.888 | 0.865 | 0.890 | 0.469 | 0.719 |
+| group_s1024 | yolo11s.pt | 1024 | 40 | 0 | 0.883 | 0.827 | 0.884 | 0.488 | 0.712 |
+| group_s1280 **(selected)** | yolo11s.pt | 1280 | 40 | 0 | 0.900 | 0.892 | 0.897 | 0.468 | 0.751 |
+| group_m1024 | yolo11m.pt | 1024 | 40 | 0 | 0.827 | 0.835 | 0.867 | 0.452 | 0.754 |
+| group_s768_e80 | yolo11s.pt | 768 | 80 | 0 | 0.880 | 0.907 | 0.894 | 0.486 | 0.718 |
+| group_s768_e80_seed1 | yolo11s.pt | 768 | 80 | 1 | 0.795 | 0.838 | 0.853 | 0.462 | 0.635 |
+| group_s1280_e80 | yolo11s.pt | 1280 | 80 | 0 | 0.869 | 0.890 | 0.892 | 0.460 | 0.750 |
+| group_s1280_e80_seed1 | yolo11s.pt | 1280 | 80 | 1 | 0.822 | 0.852 | 0.867 | 0.459 | 0.673 |
+
+Seed spread (Val mAP@50): yolo11s.pt @ 768, 80 ep: 0.853-0.894 (n=2); yolo11s.pt @ 1280, 80 ep: 0.867-0.892 (n=2)
 
 ## Ablation 1 - Scene leakage (random vs video-grouped split, yolo11s @ 768)
 
@@ -17,7 +23,7 @@
 | group | group val (2 unseen matches) | 0.888 | 0.865 | 0.890 | 0.469 |
 | random | random test (leaked; only 32 balls) | 0.903 | 0.791 | 0.855 | 0.548 |
 | random | group test (79/114 tiles in random train) | 0.920 | 0.910 | 0.968 | 0.676 |
-| group | group test (unseen match) | 0.891 | 0.903 | 0.927 | 0.487 |
+| group | group test (unseen match) | 0.891 | 0.903 | 0.927 | 0.488 |
 
 ## Per-class (group_s1280, test)
 
@@ -45,7 +51,16 @@ Configuration chosen on **Val**; Test is report-only. GT is seam-merged only (no
 | val | seam-merged (conf 0.25) | 0.927 | 0.890 | 0.908 | 69 | 108 | 0.731 |
 | val | seam-merged + global NMS (conf 0.25) | 0.927 | 0.866 | 0.896 | 67 | 131 | 0.731 |
 | val | seam-merged + per-class conf | 0.947 | 0.888 | 0.916 | 49 | 110 | 0.747 |
-| test | raw (conf 0.25) | 0.877 | 0.950 | 0.912 | 72 | 27 | 0.758 |
-| test | seam-merged (conf 0.25) | 0.920 | 0.937 | 0.928 | 44 | 34 | 0.758 |
-| test | seam-merged + global NMS (conf 0.25) | 0.931 | 0.928 | 0.929 | 37 | 39 | 0.766 |
+| test | raw (conf 0.25) | 0.878 | 0.950 | 0.912 | 71 | 27 | 0.766 |
+| test | seam-merged (conf 0.25) | 0.921 | 0.937 | 0.929 | 43 | 34 | 0.766 |
+| test | seam-merged + global NMS (conf 0.25) | 0.933 | 0.928 | 0.930 | 36 | 39 | 0.774 |
 | test | seam-merged + per-class conf | 0.952 | 0.928 | 0.940 | 25 | 39 | 0.825 |
+
+## Seam label audit (group_s1280, per-class conf)
+
+Merged `Player` boxes that match no GT box (IoU < 0.5), and how many of them hit a **one-sided GT label** (the person crosses the seam but is annotated only in one tile). Each such case costs 1 FP + 1 FN. Val crops: `artifacts/eval/seam_label_audit_val.jpg` (red = merged prediction, green = GT, cyan = seam).
+
+| Split | Unmatched merged Player boxes | One-sided GT label |
+|---|---|---|
+| val | 18 | 18 |
+| test | 11 | 10 |

@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
-from data_split import assign_group_split, audit, parse_name, read_boxes, videos_of, DATA  # noqa: E402
+from data_split import assign_group_split, audit, read_boxes, videos_of, DATA  # noqa: E402
 from panorama import GT_SEAM_PAIRS, gt_boxes_global, index_frames, merge_seam_boxes, stitch  # noqa: E402
 from detector import apply_conf  # noqa: E402
 from tactics import get_H, project, smooth_libero, voronoi_half  # noqa: E402

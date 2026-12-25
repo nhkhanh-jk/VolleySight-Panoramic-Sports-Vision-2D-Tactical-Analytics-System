@@ -3,7 +3,6 @@
 Chay: python3 src/panorama.py
 """
 from collections import defaultdict
-from pathlib import Path
 
 import cv2
 import numpy as np
