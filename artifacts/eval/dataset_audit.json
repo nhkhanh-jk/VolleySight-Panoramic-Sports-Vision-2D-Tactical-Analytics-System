@@ -1,9 +1,10 @@
 {
   "images": 1051,
+  "label_lines_raw": 5190,
   "boxes": {
-    "Player": 4020,
-    "Referee": 776,
-    "Ball": 394
+    "Player": 3672,
+    "Referee": 747,
+    "Ball": 365
   },
   "empty_labels": [
     "maJM7QoN7-2935.532_4",
@@ -85,9 +86,9 @@
     "manyjMqPB": {
       "tiles": 94,
       "boxes": {
-        "Player": 743,
-        "Referee": 65,
-        "Ball": 62
+        "Player": 395,
+        "Referee": 36,
+        "Ball": 33
       }
     },
     "maoB9V01v": {

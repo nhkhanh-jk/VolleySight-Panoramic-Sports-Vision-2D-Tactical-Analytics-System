@@ -11,14 +11,14 @@
 ## 1. Key Engineering Highlights
 
 1. **Leakage-Free Video-Grouped Evaluation (`src/data_split.py`):**
-   - Audits `1,051` horizontal tiles (`768 × 768`) across `11` matches (`309` timestamps, `5,190` boxes).
+   - Audits `1,051` horizontal tiles (`768 × 768`) across `11` matches (`309` timestamps, `4,784` unique boxes; finds and drops `406` duplicated label lines from an export bug).
    - Proves empirically that naive random image splitting leaks static arena backgrounds across `5.0s` intervals, inflating validation `mAP@50` by **`+5.0%`** (`0.894 → 0.944`) and `mAP@50-95` by **`+13.9%`** (`0.469 → 0.608`).
 2. **Panoramic Canvas Reconstruction & Cross-Tile Seam Merging (`src/panorama.py`):**
    - Recovers missing unannotated outer tiles (`_0`, `_4`) via per-video **Temporal Median Background Modeling** (`3840 × 768`).
-   - Fuses **66 boundary-split objects** across tile seams (`x ∈ {768, 1536, 2304, 3072}`) using 1D vertical IoU (`IoU_y >= 0.30, delta_x <= 12 px`) + global duplicate suppression, boosting panoramic precision from **`81.8%` to `89.1%` (`+7.3%`)** and cutting false positives by **`46.0%`** (`113 → 61`).
+   - Fuses **66 boundary-split objects** across tile seams (`x ∈ {768, 1536, 2304, 3072}`) using 1D vertical IoU (`IoU_y >= 0.30, delta_x <= 12 px`). With the configuration chosen on the validation split, panoramic precision on the test match rises from **`83.1%` to `86.6%`** and false positives drop by **`24.8%`** (`105 → 79`).
 3. **Small-Object (`Ball`) Detection (`src/detector.py`):**
    - Fine-tunes `YOLO11s` at native `768 × 768` resolution with Copy-Paste (`0.3`) and Mosaic (`1.0`) augmentation.
-   - Achieves **`0.927 mAP@50`** on held-out test video (`Player`: `0.989 AP@50`, `Referee`: `0.977 AP@50`, `Ball`: `0.817 AP@50` standard / **`0.863 AP@50`** with `1152px` high-res inference).
+   - Achieves **`0.928 mAP@50`** on held-out test video (`Player`: `0.989 AP@50`, `Referee`: `0.977 AP@50`, `Ball`: `0.817 AP@50` standard / **`0.863 AP@50`** with `1152px` high-res inference, which however lowers `Ball` recall from `0.756` to `0.644`).
 4. **Annotation-Free Tactical Intelligence (`src/tactics.py`):**
    - Projects player ground-contact points (`foot_pano`) via 4-point planar **Homography** onto standard FIVB `18.0m × 9.0m` court coordinates.
    - Combines court-half geometry with **CIE-Lab torso K-Means clustering** to identify `TEAM_LEFT`, `TEAM_RIGHT`, and contrasting-jersey `Libero` players (`97.2%` valid formation separation on test frames).
@@ -31,18 +31,37 @@
 Full tables available in [`artifacts/eval/ablation_results.md`](artifacts/eval/ablation_results.md).
 
 ### 2.1 Scene Leakage Benchmark (Random vs Video-Grouped Split)
-| Split Strategy | Val Precision | Val Recall | Val mAP@50 | Val mAP@50-95 | Test mAP@50 |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| Naive Random Split (Leaked Arenas) | 0.914 | 0.918 | 0.944 | 0.608 | 0.970 (leaked) |
-| **Video-Grouped Split (Ours)** | **0.888** | **0.866** | **0.894** | **0.469** | **0.927** |
+| Train Split | Evaluation Set | Precision | Recall | mAP@50 | mAP@50-95 |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| Naive Random Split | Random Val (leaked arenas) | 0.910 | 0.917 | 0.944 | 0.607 |
+| **Video-Grouped Split (Ours)** | Group Val (2 unseen matches) | **0.888** | **0.865** | **0.894** | **0.471** |
+| Naive Random Split | Group Test (`79/114` of its tiles were in random train) | 0.920 | 0.910 | 0.970 | 0.678 |
+| **Video-Grouped Split (Ours)** | Group Test (unseen match) | **0.891** | **0.903** | **0.928** | **0.488** |
 
-### 2.2 Cross-Tile Seam Fusion & Small-Ball Inference (`group_split` Test Set)
-| Pipeline Variant | Precision | Recall | False Positives | `Ball` AP@50 | Overall mAP@50 |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| Raw Per-Tile Predictions (`imgsz=768`) | 0.818 | 0.962 | 113 | 0.817 | 0.927 |
-| **+ Seam Merger & Global NMS** | **0.891 (`+7.3%`)** | **0.945** | **61 (`-46.0%`)** | 0.817 | 0.927 |
-| **+ TTA (`augment=True`)** | — | — | — | 0.842 (`+2.5%`) | **0.935** |
-| **+ High-Res Upscale (`imgsz=1152`)** | — | — | — | **0.863 (`+4.6%`)** | 0.931 |
+Random splitting inflates validation `mAP@50` by **`+5.0`** points and `mAP@50-95` by **`+13.6`** points. (The random split's own test set scores only `0.856 mAP@50` because it holds just `32` balls: `Ball` AP `0.591` is too noisy to compare, while `Player`/`Referee` reach `0.988`.)
+
+### 2.2 Small-Ball Inference (`group_split` Test Set)
+| Inference | `Ball` AP@50 | `Ball` Recall | Overall mAP@50 |
+| :--- | :---: | :---: | :---: |
+| Standard (`imgsz=768`) | 0.817 | **0.756** | 0.928 |
+| High-Res Upscale (`imgsz=1152`) | **0.863** | 0.644 | 0.931 |
+| TTA (`augment=True`) | 0.842 | 0.667 | **0.935** |
+
+Higher resolution and TTA rank balls better (higher AP) but find fewer of them at the default threshold (lower recall): a trade-off, not a free win.
+
+### 2.3 Cross-Tile Seam Fusion (panorama, `IoU >= 0.5`, `conf >= 0.25`)
+Configuration chosen on **Val**; Test is reported once. Ground truth is seam-merged only (occluded players are kept).
+
+| Split | Post-Processing | Precision | Recall | F1 | FP | FN |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| Val | Raw per-tile predictions | 0.870 | 0.920 | 0.894 | 135 | 78 |
+| Val | **Seam merge** | **0.898** | 0.903 | **0.901** | 100 | 95 |
+| Val | Seam merge + global NMS (rejected) | 0.901 | 0.878 | 0.889 | 94 | 120 |
+| Test | Raw per-tile predictions | 0.831 | 0.961 | 0.891 | 105 | 21 |
+| Test | **Seam merge** | **0.866** | 0.946 | **0.904** | **79** | 29 |
+| Test | Seam merge + global NMS (not selected) | 0.900 | 0.939 | 0.919 | 56 | 33 |
+
+Global NMS happens to score higher on Test, but it was rejected because it lowers F1 on Val; picking it from Test numbers would leak the test set into model selection.
 
 ---
 
@@ -87,7 +106,7 @@ Volleyball/
 │   ├── detector.py               # YOLO11s training, multi-scale inference & seam ablation
 │   └── tactics.py                # CIE-Lab K-Means team/libero clustering, 2D homography & Voronoi
 ├── tests/
-│   └── test_pipeline.py          # Automated verification suite (6/6 passing)
+│   └── test_pipeline.py          # Automated verification suite (9/9 passing)
 ├── colab/
 │   └── train_colab.ipynb         # Turnkey A100 Colab training notebook
 ├── app.py                        # Interactive Streamlit dashboard (Panorama + 2D Radar + JSON)
@@ -104,4 +123,5 @@ Volleyball/
 
 1. **Arena Overlap Across Video IDs:** While all `11` `video_id` prefixes are separated across Train/Val/Test, test video `mak0QV2pk` and train video `maJM7QoN7` were recorded in the same arena (`NetAachen`). True cross-venue evaluation is best reflected by the **Validation set (`0.894 mAP@50`)**, where `majXaA68z` and `maNen4zOD` come from completely distinct halls.
 2. **Manual 4-Point Homography Calibration:** Court corners in `artifacts/homography.json` were calibrated manually on stitched background grids for the 9 full-court videos (`maoB9V01v` and `maOeB7zdz` are excluded from 2D projection due to having only 1–3 timestamps).
-3. **2D Ball Ground Projection:** Projecting an airborne ball through a ground-plane homography maps its perspective ray onto the floor rather than its true 3D `(X, Y, Z)` coordinates.
+3. **Net Seam Coincidence:** the centre tile seam (`x = 1536`) sits at the net, where players of both teams stand on either side of it; most remaining wrong seam merges (recall `0.961 → 0.946` on test) happen there.
+4. **2D Ball Ground Projection:** Projecting an airborne ball through a ground-plane homography maps its perspective ray onto the floor rather than its true 3D `(X, Y, Z)` coordinates.
