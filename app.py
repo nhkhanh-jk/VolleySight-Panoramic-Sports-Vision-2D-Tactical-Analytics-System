@@ -13,7 +13,7 @@ import streamlit as st
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "src"))
 from data_split import DATA, OUT  # noqa: E402
-from detector import _device, predict_frame, weights  # noqa: E402
+from detector import _device, apply_conf, pipeline_config, predict_frame, weights  # noqa: E402
 from panorama import SEAMS, TILE, gt_boxes_global, index_frames, load_backgrounds, merge_seam_boxes, stitch  # noqa: E402
 from tactics import _CALIB, analyze, radar  # noqa: E402
 
@@ -21,6 +21,7 @@ TEAM_BGR = {"TEAM_LEFT": (255, 120, 40), "TEAM_RIGHT": (60, 60, 230)}
 VIDEO_PATH = ROOT / "output.mp4"
 
 st.set_page_config(page_title="VolleySight", layout="wide")
+CFG = pipeline_config()  # model + nguong theo lop da chon tren Val (artifacts/eval/pipeline.json)
 
 
 @st.cache_data
@@ -36,7 +37,7 @@ def load_bg():
 @st.cache_resource
 def load_model():
     from ultralytics import YOLO
-    return YOLO(str(weights("group_split")))
+    return YOLO(str(weights(CFG["model"])))
 
 
 def render_annotated_frame(pano, boxes, state, real=None, draw_seams=True):
@@ -88,7 +89,7 @@ else:
     video_label = st.sidebar.selectbox("Tran dau (video_id)", videos)
     stamps = sorted(ts for (v, ts) in frames if v == video_label)
     ts = st.sidebar.select_slider("Timestamp (s)", stamps)
-    has_model = weights("group_split").exists()
+    has_model = weights(CFG["model"]).exists()
     source = st.sidebar.radio("Nguon box", ["Nhan that (GT)"] + (["Model YOLO"] if has_model else []))
     show_seam = st.sidebar.checkbox("Merge seam", True)
     pano, real = stitch(video_label, ts, frames, bg)
@@ -96,7 +97,8 @@ else:
         boxes = gt_boxes_global(video_label, ts, frames)
     else:
         tiles = {t: DATA / f"{s}.jpg" for t, s in frames[(video_label, ts)].items()}
-        boxes = predict_frame(load_model(), tiles)
+        boxes = apply_conf(predict_frame(load_model(), tiles, conf=min(CFG["conf_id"].values()), imgsz=CFG["imgsz"]),
+                           CFG["conf_id"])
     if show_seam:
         boxes = merge_seam_boxes(boxes)
     state = analyze(video_label, ts, boxes, pano)

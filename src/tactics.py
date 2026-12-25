@@ -3,6 +3,7 @@
 python3 src/tactics.py   # self-check tren tran test (mak0QV2pk) bang nhan that
 """
 import json
+from collections import defaultdict
 from pathlib import Path
 
 import cv2
@@ -167,6 +168,20 @@ def radar(state, scale=50, margin=3):
     return img
 
 
+def smooth_libero(players, votes):
+    """Bo phieu theo track: moi doi toi da 1 Libero = nguoi co ty le phieu Libero cao nhat (> 50%)
+    trong cua so gan day. Tranh co Libero nhay qua lai giua cac frame."""
+    for p in players:
+        votes[p["track_id"]].append(p["is_libero"])
+    for team in ("TEAM_LEFT", "TEAM_RIGHT"):
+        side = [p for p in players if p["team"] == team]
+        for p in side:
+            p["is_libero"] = False
+        if side:
+            best = max(side, key=lambda p: np.mean(votes[p["track_id"]]))
+            best["is_libero"] = bool(np.mean(votes[best["track_id"]]) > 0.5)
+
+
 def export_demo_video(
     video_path=None,
     out_path=None,
@@ -179,7 +194,9 @@ def export_demo_video(
     Chay: python3 src/tactics.py video [start_frame] [end_frame]
     """
     from collections import deque
-    from detector import _device, weights
+    from itertools import count
+
+    from detector import _device, pipeline_config, weights
     from ultralytics import YOLO
 
     root = OUT.parent
@@ -187,7 +204,7 @@ def export_demo_video(
     out_path = Path(out_path or (OUT / "eval" / "volleysight_demo.mp4"))
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
-    model = YOLO(str(weights("group_split")))
+    model = YOLO(str(weights(pipeline_config()["model"])))
     dev = _device()
     cap = cv2.VideoCapture(str(video_path))
     fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
@@ -201,6 +218,10 @@ def export_demo_video(
     team_bgr = {"TEAM_LEFT": (255, 140, 40), "TEAM_RIGHT": (60, 60, 235)}
     corners = np.int32(_CALIB["output.mp4"]["img_pts"]).reshape((-1, 1, 2))
     ball_trail = deque(maxlen=14)
+    untracked = count(-1, -1)                       # id am, duy nhat cho box ByteTrack chua xac nhan
+    votes = defaultdict(lambda: deque(maxlen=15))   # ~0.5s lich su co Libero moi track
+    flips = {"raw": 0, "smoothed": 0}               # so lan co Libero cua 1 track doi trang thai
+    last = {"raw": {}, "smoothed": {}}
 
     cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
     for fidx in range(start_frame, end_frame):
@@ -208,7 +229,11 @@ def export_demo_video(
         if not ok:
             break
         ts = round(fidx / fps, 2)
-        r = model.predict(frame, imgsz=imgsz, conf=conf, device=dev, verbose=False)[0]
+        # ByteTrack (Kalman + giu id qua vai frame bo sot): tren clip demo 23 id (vs 71 cua tracker IoU),
+        # track trung vi 147 frame (vs 9). Can goi `lap`.
+        r = model.track(frame, persist=True, tracker="bytetrack.yaml", imgsz=imgsz, conf=conf,
+                        device=dev, verbose=False)[0]
+        tid = r.boxes.id.int().tolist() if r.boxes.id is not None else [None] * len(r.boxes)
         boxes = [
             [int(c), x1, y1, x2, y2, s]
             for (x1, y1, x2, y2), c, s in zip(
@@ -216,6 +241,15 @@ def export_demo_video(
             )
         ]
         state = analyze("output.mp4", ts, boxes, frame)
+        id_of = {tuple(round(v, 1) for v in b[1:5]): i for b, i in zip(boxes, tid)}  # analyze lam tron bbox 1 so
+        for p in state["players"]:
+            i = id_of.get(tuple(p["bbox_pano"]))
+            p["track_id"] = i if i is not None else next(untracked)
+        raw_flags = {p["track_id"]: p["is_libero"] for p in state["players"]}
+        smooth_libero(state["players"], votes)
+        for kind, flags in (("raw", raw_flags), ("smoothed", {p["track_id"]: p["is_libero"] for p in state["players"]})):
+            flips[kind] += sum(last[kind].get(i, f) != f for i, f in flags.items())
+            last[kind] = flags
 
         # 1. Top panel: Annotated Panorama + court boundary + ball trajectory
         top = frame.copy()
@@ -286,6 +320,7 @@ def export_demo_video(
 
     cap.release()
     writer.release()
+    print(f"Libero flag flips per track: raw={flips['raw']} smoothed={flips['smoothed']}")
     print(f"OK -> {out_path}")
     return out_path
 

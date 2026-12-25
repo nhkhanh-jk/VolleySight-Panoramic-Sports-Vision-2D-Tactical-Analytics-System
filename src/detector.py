@@ -1,10 +1,13 @@
-"""Phase 2 - Train YOLO, danh gia, va 2 thi nghiem ablation.
+"""Phase 2 - Train YOLO, chon model + nguong tren Val, danh gia va ablation.
 
-python3 src/detector.py train   # train group_split (model chinh) + random_split (chi de chung minh leak)
-python3 src/detector.py eval    # ablation -> artifacts/eval/ablation_results.md
+python3 src/detector.py train                    # baseline: group_split (model chinh) + random_split (chung minh leak)
+python3 src/detector.py train group_s1024 ...    # train them ung vien trong RECIPES (Colab GPU)
+python3 src/detector.py eval                     # chon model + nguong tren Val -> ablation_results.md + pipeline.json
 """
+import json
 import sys
 from collections import defaultdict
+from functools import cache
 
 import numpy as np
 
@@ -13,17 +16,24 @@ from panorama import TILE, gt_boxes_global, merge_seam_boxes
 
 RUNS = OUT / "runs"
 SPLITS = OUT / "splits"
+PIPELINE = OUT / "eval" / "pipeline.json"   # cau hinh suy luan da chon tren Val (app.py, tactics.py doc file nay)
 IMGSZ = 768
+CONF_GRID = tuple(round(0.05 * k, 2) for k in range(1, 15))   # 0.05 .. 0.70
+
+# ten run -> (split de train, weights khoi tao, imgsz). Chi khac nhau imgsz / co model de so sanh sach.
+RECIPES = {
+    "group_split": ("group_split", "yolo11s.pt", 768),    # baseline
+    "random_split": ("random_split", "yolo11s.pt", 768),  # chi de chung minh leak
+    "group_s1024": ("group_split", "yolo11s.pt", 1024),   # bong 33px -> ~44px khi upscale
+    "group_s1280": ("group_split", "yolo11s.pt", 1280),
+    "group_m1024": ("group_split", "yolo11m.pt", 1024),
+}
 
 
+@cache
 def _device():
     import torch
     return "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
-
-
-# A100/CUDA: batch 16, 40 epoch. Mac MPS: batch 8, 25 epoch (nhe hon cho may ca nhan)
-_GPU = _device() == "cuda"
-EPOCHS, BATCH = (40, 16) if _GPU else (25, 8)
 
 
 def weights(name):
@@ -32,21 +42,26 @@ def weights(name):
 
 def train(name):
     from ultralytics import YOLO
-    model = YOLO("yolo11s.pt")
-    # copy_paste/mosaic/scale: tang du lieu giup bong nho (~33px) de hoc hon
-    model.train(
-        data=str(SPLITS / name / "data.yaml"), imgsz=IMGSZ, epochs=EPOCHS, batch=BATCH,
+    split, base, imgsz = RECIPES[name]
+    gpu = _device() == "cuda"
+    # A100: batch 16, 40 epoch (giong baseline). Mac MPS: batch 8, 25 epoch.
+    # Khong dung copy_paste: Ultralytics chi copy-paste khi co nhan segmentation -> voi nhan bbox la no-op.
+    # best.pt = epoch co fitness tot nhat tren Val (group val) => early stopping hop le, khong cham Test.
+    YOLO(base).train(
+        data=str(SPLITS / split / "data.yaml"), imgsz=imgsz, epochs=40 if gpu else 25, batch=16 if gpu else 8,
         device=_device(), project=str(RUNS), name=name, exist_ok=True, workers=2,
-        mosaic=1.0, copy_paste=0.3, scale=0.5, patience=15, seed=0,
+        mosaic=1.0, scale=0.5, patience=15, seed=0,
     )
 
 
-def val(name, split_name, split="test", **kw):
-    """Tra ve dict metric (per-class AP50, recall, mAP50, mAP50-95)."""
+def val(name, split="test", data=None, **kw):
+    """Metric Ultralytics cua run `name` tren `split` cua `data` (mac dinh: split da train)."""
     from ultralytics import YOLO
+    data = data or RECIPES[name][0]
+    kw.setdefault("imgsz", RECIPES[name][2])
     m = YOLO(str(weights(name))).val(
-        data=str(SPLITS / split_name / "data.yaml"), split=split, device=_device(),
-        batch=16, verbose=False, plots=False, **kw)
+        data=str(SPLITS / data / "data.yaml"), split=split, device=_device(),
+        batch=16, verbose=False, plots=False, project=str(RUNS / "_val"), name="val", exist_ok=True, **kw)
     b = m.box
     return {
         "P": b.mp, "R": b.mr, "mAP50": b.map50, "mAP50-95": b.map,
@@ -99,6 +114,20 @@ def predict_frame(model, tiles, conf=0.25, imgsz=IMGSZ):
     return pred
 
 
+def apply_conf(boxes, conf):
+    """Loc box theo nguong rieng tung lop. conf: {class_id: nguong}."""
+    return [b for b in boxes if b[5] >= conf[int(b[0])]]
+
+
+def pipeline_config():
+    """Cau hinh suy luan da chon tren Val boi evaluate(). Chua chay eval -> baseline, conf 0.25."""
+    cfg = {"model": "group_split", "imgsz": IMGSZ, "conf": {c: 0.25 for c in CLASSES}}
+    if PIPELINE.exists():
+        cfg.update(json.loads(PIPELINE.read_text()))
+    cfg["conf_id"] = {CLASSES.index(c): t for c, t in cfg["conf"].items()}
+    return cfg
+
+
 def global_nms(boxes, iou_thr=0.45, iomin_thr=0.70):
     """NMS cung lop tren ca panorama. CHI dung trong ablation de chung minh vi sao bi loai:
     tren Val no lam giam F1 (xoa cau thu that dang che nhau)."""
@@ -112,72 +141,127 @@ def global_nms(boxes, iou_thr=0.45, iomin_thr=0.70):
     return kept
 
 
-def seam_ablation(name="group_split", split="test"):
-    """Tile cua 1 split -> box toan cuc. So sanh pred tho / da gop seam / gop seam + NMS toan cuc,
-    doi chieu GT da gop seam (moi vat the 1 box => nua-nguoi o 2 tile cua pred tho bi tinh FP/FN).
-    GT KHONG qua NMS: cau thu che nhau la nguoi that."""
+@cache
+def _panorama_preds(name, split):
+    """[(pred conf>=0.05 chua merge, GT da gop seam)] cho moi frame cua split (group_split).
+    Du doan 1 lan o conf thap roi loc lai = giong het du doan o conf cao hon (NMS xet theo score)."""
     from ultralytics import YOLO
     model = YOLO(str(weights(name)))
     frames = defaultdict(dict)
     for p in sorted((SPLITS / "group_split" / "images" / split).glob("*.jpg")):
         v, ts, t = parse_name(p.stem)
         frames[(v, ts)][t] = p.stem
-    variants = {"raw": lambda b: b, "seam-merged": merge_seam_boxes,
-                "seam-merged + global NMS": lambda b: global_nms(merge_seam_boxes(b))}
-    totals = {k: np.zeros(3) for k in variants}
-    for (v, ts), tiles in frames.items():
-        gt = merge_seam_boxes(gt_boxes_global(v, ts, frames))
-        pred = predict_frame(model, {t: DATA / f"{s}.jpg" for t, s in tiles.items()})
-        for k, fn in variants.items():
-            totals[k] += match(fn(pred), gt)
+    return [(predict_frame(model, {t: DATA / f"{s}.jpg" for t, s in tiles.items()}, conf=0.05,
+                           imgsz=RECIPES[name][2]),
+             merge_seam_boxes(gt_boxes_global(v, ts, frames)))
+            for (v, ts), tiles in frames.items()]
+
+
+def _counts(recs, post, conf):
+    """(3 lop x [tp, fp, fn]) sau khi loc nguong + hau xu ly `post`."""
+    T = np.zeros((len(CLASSES), 3))
+    for pred, gt in recs:
+        out = post(apply_conf(pred, conf))
+        for c in range(len(CLASSES)):
+            T[c] += match([b for b in out if b[0] == c], [g for g in gt if g[0] == c])
+    return T
+
+
+def _prf(tp, fp, fn):
+    p, r = tp / max(tp + fp, 1), tp / max(tp + fn, 1)
+    return {"precision": p, "recall": r, "f1": 2 * p * r / max(p + r, 1e-9), "fp": int(fp), "fn": int(fn)}
+
+
+def tune_conf(name):
+    """Nguong rieng tung lop toi da F1 cua lop do tren VAL (sau seam merge). match chi khop cung lop
+    nen moi lop toi uu doc lap."""
+    recs = _panorama_preds(name, "val")
+    best = {}
+    for c in range(len(CLASSES)):
+        f1 = {t: _prf(*_counts(recs, merge_seam_boxes, defaultdict(lambda: 1.1, {c: t}))[c])["f1"] for t in CONF_GRID}
+        best[c] = max(CONF_GRID, key=lambda t: (round(f1[t], 4), -abs(t - 0.25)))
+    return best
+
+
+def seam_ablation(name, split, tuned):
+    """Pred tho / gop seam / gop seam + NMS toan cuc (conf 0.25) / gop seam + nguong theo lop (chon tren Val).
+    Doi chieu GT chi gop seam: cau thu che nhau la nguoi that nen GT KHONG qua NMS."""
+    recs, c25 = _panorama_preds(name, split), {c: 0.25 for c in range(len(CLASSES))}
+    variants = {
+        "raw (conf 0.25)": (lambda b: b, c25),
+        "seam-merged (conf 0.25)": (merge_seam_boxes, c25),
+        "seam-merged + global NMS (conf 0.25)": (lambda b: global_nms(merge_seam_boxes(b)), c25),
+        "seam-merged + per-class conf": (merge_seam_boxes, tuned),
+    }
     res = {}
-    for k, (tp, fp, fn) in totals.items():
-        p, r = tp / max(tp + fp, 1), tp / max(tp + fn, 1)
-        res[k] = {"precision": p, "recall": r, "f1": 2 * p * r / max(p + r, 1e-9), "fp": int(fp), "fn": int(fn)}
+    for k, (post, conf) in variants.items():
+        T = _counts(recs, post, conf)
+        res[k] = _prf(*T.sum(0)) | {"ball_f1": _prf(*T[CLASSES.index("Ball")])["f1"]}
     return res
 
 
 def evaluate():
-    """Gate 2. Moi con so trong README/ablation_results.md deu sinh ra tu ham nay."""
+    """Gate 2. Moi con so trong README/ablation_results.md deu sinh ra tu ham nay.
+    Model va nguong chon tren VAL; Test chi bao cao cho cau hinh da chon."""
     fmt = lambda m: f"{m['P']:.3f} | {m['R']:.3f} | {m['mAP50']:.3f} | {m['mAP50-95']:.3f}"
-    g_val, r_val = val("group_split", "group_split", "val"), val("random_split", "random_split", "val")
-    g_test, r_test = val("group_split", "group_split"), val("random_split", "random_split")
-    r_on_g = val("random_split", "group_split")  # model train random, thu tren tran test cua group split
-    rows = ["# VolleySight - Ablation results (generated by `python3 src/detector.py eval`)\n",
-            "## Ablation 1 - Scene leakage (random vs video-grouped split)\n",
-            "| Train split | Eval set | Precision | Recall | mAP@50 | mAP@50-95 |\n|---|---|---|---|---|---|",
-            f"| random | random val (leaked arenas) | {fmt(r_val)} |",
-            f"| group | group val (2 unseen matches) | {fmt(g_val)} |",
-            f"| random | random test (leaked; only 32 balls) | {fmt(r_test)} |",
-            f"| random | group test (79/114 tiles in random train) | {fmt(r_on_g)} |",
-            f"| group | group test (unseen match) | {fmt(g_test)} |\n",
-            "## Per-class (group_split, test)\n",
-            "| Class | AP@50 | Recall |\n|---|---|---|"]
-    rows += [f"| {c} | {g_test['AP50'][c]:.3f} | {g_test['recall'][c]:.3f} |" for c in CLASSES]
+    rows = ["# VolleySight - Ablation results (generated by `python3 src/detector.py eval`)\n"]
 
-    rows.append("\n## Ablation 2a - Small ball inference (group_split, test)\n")
-    rows.append("| Inference | Ball AP@50 | Ball Recall | mAP@50 |\n|---|---|---|---|")
-    for label, kw in [("standard imgsz=768", {}), ("upscale imgsz=1152", {"imgsz": 1152}),
+    # 0. Chon model: ung vien group_* da co weights, xep theo mAP@50 tren Val
+    cands = {n: val(n, "val") for n in RECIPES if n.startswith("group") and weights(n).exists()}
+    best = max(cands, key=lambda n: cands[n]["mAP50"])
+    imgsz = RECIPES[best][2]
+    rows += ["## Model selection (group val, 2 unseen matches)\n",
+             "| Run | Base | imgsz | Precision | Recall | mAP@50 | mAP@50-95 | Ball AP@50 |",
+             "|---|---|---|---|---|---|---|---|"]
+    rows += [f"| {n}{' **(selected)**' if n == best else ''} | {RECIPES[n][1]} | {RECIPES[n][2]} | {fmt(m)} | "
+             f"{m['AP50']['Ball']:.3f} |" for n, m in cands.items()]
+
+    # 1. Leakage: cung cong thuc (yolo11s, 768), chi khac cach chia
+    g_test = val("group_split")
+    r_val, r_test = val("random_split", "val"), val("random_split")
+    r_on_g = val("random_split", data="group_split")  # model train random, thu tren tran test cua group split
+    rows += ["\n## Ablation 1 - Scene leakage (random vs video-grouped split, yolo11s @ 768)\n",
+             "| Train split | Eval set | Precision | Recall | mAP@50 | mAP@50-95 |\n|---|---|---|---|---|---|",
+             f"| random | random val (leaked arenas) | {fmt(r_val)} |",
+             f"| group | group val (2 unseen matches) | {fmt(cands['group_split'])} |",
+             f"| random | random test (leaked; only 32 balls) | {fmt(r_test)} |",
+             f"| random | group test (79/114 tiles in random train) | {fmt(r_on_g)} |",
+             f"| group | group test (unseen match) | {fmt(g_test)} |\n"]
+
+    sel_test = g_test if best == "group_split" else val(best)
+    rows += [f"## Per-class ({best}, test)\n", "| Class | AP@50 | Recall |\n|---|---|---|"]
+    rows += [f"| {c} | {sel_test['AP50'][c]:.3f} | {sel_test['recall'][c]:.3f} |" for c in CLASSES]
+
+    rows += [f"\n## Ablation 2a - Small ball inference ({best}, test)\n",
+             "| Inference | Ball AP@50 | Ball Recall | mAP@50 |\n|---|---|---|---|"]
+    up = int(imgsz * 1.5) // 32 * 32
+    for label, kw in [(f"standard imgsz={imgsz}", {}), (f"upscale imgsz={up}", {"imgsz": up}),
                       ("TTA augment=True", {"augment": True})]:
-        m = g_test if not kw else val("group_split", "group_split", **kw)
+        m = sel_test if not kw else val(best, **kw)
         rows.append(f"| {label} | {m['AP50']['Ball']:.3f} | {m['recall']['Ball']:.3f} | {m['mAP50']:.3f} |")
 
-    rows.append("\n## Ablation 2b - Seam merging (panorama, IoU 0.5, conf 0.25)\n")
-    rows.append("Configuration chosen on **Val**; Test is report-only. GT is seam-merged only (no NMS).\n")
-    rows.append("| Split | Predictions | Precision | Recall | F1 | FP | FN |\n|---|---|---|---|---|---|---|")
+    tuned = tune_conf(best)
+    rows += [f"\n## Ablation 2b - Seam merging & per-class confidence ({best}, panorama, IoU 0.5)\n",
+             "Configuration chosen on **Val**; Test is report-only. GT is seam-merged only (no NMS). "
+             f"Per-class conf tuned on Val: {', '.join(f'{CLASSES[c]} {t:.2f}' for c, t in tuned.items())}.\n",
+             "| Split | Predictions | Precision | Recall | F1 | FP | FN | Ball F1 |\n|---|---|---|---|---|---|---|---|"]
     for split in ("val", "test"):
-        for k, m in seam_ablation(split=split).items():
-            rows.append(f"| {split} | {k} | {m['precision']:.3f} | {m['recall']:.3f} | {m['f1']:.3f} | {m['fp']} | {m['fn']} |")
+        for k, m in seam_ablation(best, split, tuned).items():
+            rows.append(f"| {split} | {k} | {m['precision']:.3f} | {m['recall']:.3f} | {m['f1']:.3f} | "
+                        f"{m['fp']} | {m['fn']} | {m['ball_f1']:.3f} |")
 
     (OUT / "eval").mkdir(parents=True, exist_ok=True)
     (OUT / "eval" / "ablation_results.md").write_text("\n".join(rows) + "\n")
+    PIPELINE.write_text(json.dumps({"model": best, "imgsz": imgsz, "selected_by": "val mAP@50",
+                                    "conf": {CLASSES[c]: t for c, t in tuned.items()}}, indent=2) + "\n")
     print("\n".join(rows))
+    print(f"OK -> artifacts/eval/ablation_results.md, {PIPELINE.relative_to(OUT.parent)}")
 
 
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else "eval"
     if cmd == "train":
-        for n in ("group_split", "random_split"):
+        for n in sys.argv[2:] or ("group_split", "random_split"):
             train(n)
     else:
         evaluate()

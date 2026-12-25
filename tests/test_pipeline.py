@@ -7,7 +7,8 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 from data_split import assign_group_split, audit, parse_name, read_boxes, videos_of, DATA  # noqa: E402
 from panorama import GT_SEAM_PAIRS, gt_boxes_global, index_frames, merge_seam_boxes, stitch  # noqa: E402
-from tactics import get_H, project, voronoi_half  # noqa: E402
+from detector import apply_conf  # noqa: E402
+from tactics import get_H, project, smooth_libero, voronoi_half  # noqa: E402
 
 
 def test_group_split_has_no_shared_video():
@@ -76,6 +77,22 @@ def test_voronoi_conserves_half_court_area():
     pts = np.array([[1.0, 2.0], [4.0, 7.0], [8.0, 4.0]])
     areas, dead, cov = voronoi_half(pts, 0.0)
     assert abs(sum(areas) - 81.0) < 1e-6 and 0 <= cov <= 100
+
+
+def test_apply_conf_is_per_class():
+    boxes = [[0, 0, 0, 1, 1, 0.38], [2, 0, 0, 1, 1, 0.38], [1, 0, 0, 1, 1, 0.9]]
+    out = apply_conf(boxes, {0: 0.40, 1: 0.40, 2: 0.35})
+    assert [b[0] for b in out] == [2, 1]
+
+
+def test_smooth_libero_one_per_team_by_majority_vote():
+    from collections import defaultdict, deque
+    votes = defaultdict(lambda: deque(maxlen=5))
+    mk = lambda i, team, lib: {"track_id": i, "team": team, "is_libero": lib}
+    for lib in (True, True, False):           # track 1: Libero 2/3 khung, track 2: 1/3 khung
+        ps = [mk(1, "TEAM_LEFT", lib), mk(2, "TEAM_LEFT", not lib), mk(3, "TEAM_RIGHT", False)]
+        smooth_libero(ps, votes)
+    assert [p["is_libero"] for p in ps] == [True, False, False]
 
 
 if __name__ == "__main__":  # chay khong can pytest: python3 tests/test_pipeline.py
