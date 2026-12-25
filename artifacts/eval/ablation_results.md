@@ -4,45 +4,48 @@
 
 | Run | Base | imgsz | Precision | Recall | mAP@50 | mAP@50-95 | Ball AP@50 |
 |---|---|---|---|---|---|---|---|
-| group_split **(selected)** | yolo11s.pt | 768 | 0.888 | 0.865 | 0.894 | 0.471 | 0.721 |
+| group_split | yolo11s.pt | 768 | 0.888 | 0.865 | 0.890 | 0.469 | 0.719 |
+| group_s1024 | yolo11s.pt | 1024 | 0.883 | 0.827 | 0.885 | 0.488 | 0.712 |
+| group_s1280 **(selected)** | yolo11s.pt | 1280 | 0.900 | 0.892 | 0.897 | 0.468 | 0.751 |
+| group_m1024 | yolo11m.pt | 1024 | 0.827 | 0.837 | 0.867 | 0.452 | 0.754 |
 
 ## Ablation 1 - Scene leakage (random vs video-grouped split, yolo11s @ 768)
 
 | Train split | Eval set | Precision | Recall | mAP@50 | mAP@50-95 |
 |---|---|---|---|---|---|
-| random | random val (leaked arenas) | 0.910 | 0.917 | 0.944 | 0.607 |
-| group | group val (2 unseen matches) | 0.888 | 0.865 | 0.894 | 0.471 |
-| random | random test (leaked; only 32 balls) | 0.903 | 0.791 | 0.856 | 0.549 |
-| random | group test (79/114 tiles in random train) | 0.920 | 0.910 | 0.970 | 0.678 |
-| group | group test (unseen match) | 0.891 | 0.903 | 0.928 | 0.488 |
+| random | random val (leaked arenas) | 0.910 | 0.917 | 0.939 | 0.605 |
+| group | group val (2 unseen matches) | 0.888 | 0.865 | 0.890 | 0.469 |
+| random | random test (leaked; only 32 balls) | 0.903 | 0.791 | 0.855 | 0.548 |
+| random | group test (79/114 tiles in random train) | 0.920 | 0.910 | 0.968 | 0.676 |
+| group | group test (unseen match) | 0.891 | 0.903 | 0.927 | 0.487 |
 
-## Per-class (group_split, test)
+## Per-class (group_s1280, test)
 
 | Class | AP@50 | Recall |
 |---|---|---|
-| Player | 0.989 | 0.977 |
-| Referee | 0.977 | 0.977 |
-| Ball | 0.817 | 0.756 |
+| Player | 0.992 | 0.988 |
+| Referee | 0.920 | 0.916 |
+| Ball | 0.840 | 0.756 |
 
-## Ablation 2a - Small ball inference (group_split, test)
+## Ablation 2a - Small ball inference (group_s1280, test)
 
 | Inference | Ball AP@50 | Ball Recall | mAP@50 |
 |---|---|---|---|
-| standard imgsz=768 | 0.817 | 0.756 | 0.928 |
-| upscale imgsz=1152 | 0.863 | 0.644 | 0.931 |
-| TTA augment=True | 0.842 | 0.667 | 0.935 |
+| standard imgsz=1280 | 0.840 | 0.756 | 0.917 |
+| upscale imgsz=1920 | 0.826 | 0.667 | 0.928 |
+| TTA augment=True | 0.838 | 0.711 | 0.926 |
 
-## Ablation 2b - Seam merging & per-class confidence (group_split, panorama, IoU 0.5)
+## Ablation 2b - Seam merging & per-class confidence (group_s1280, panorama, IoU 0.5)
 
-Configuration chosen on **Val**; Test is report-only. GT is seam-merged only (no NMS). Per-class conf tuned on Val: Player 0.40, Referee 0.40, Ball 0.35.
+Configuration chosen on **Val**; Test is report-only. GT is seam-merged only (no NMS). Per-class conf tuned on Val: Player 0.45, Referee 0.30, Ball 0.45.
 
 | Split | Predictions | Precision | Recall | F1 | FP | FN | Ball F1 |
 |---|---|---|---|---|---|---|---|
-| val | raw (conf 0.25) | 0.870 | 0.920 | 0.894 | 135 | 78 | 0.755 |
-| val | seam-merged (conf 0.25) | 0.898 | 0.903 | 0.901 | 100 | 95 | 0.755 |
-| val | seam-merged + global NMS (conf 0.25) | 0.901 | 0.878 | 0.889 | 94 | 120 | 0.755 |
-| val | seam-merged + per-class conf | 0.942 | 0.888 | 0.914 | 54 | 110 | 0.760 |
-| test | raw (conf 0.25) | 0.831 | 0.961 | 0.891 | 105 | 21 | 0.760 |
-| test | seam-merged (conf 0.25) | 0.866 | 0.946 | 0.904 | 79 | 29 | 0.760 |
-| test | seam-merged + global NMS (conf 0.25) | 0.900 | 0.939 | 0.919 | 56 | 33 | 0.760 |
-| test | seam-merged + per-class conf | 0.912 | 0.944 | 0.928 | 49 | 30 | 0.796 |
+| val | raw (conf 0.25) | 0.886 | 0.905 | 0.896 | 114 | 93 | 0.731 |
+| val | seam-merged (conf 0.25) | 0.927 | 0.890 | 0.908 | 69 | 108 | 0.731 |
+| val | seam-merged + global NMS (conf 0.25) | 0.927 | 0.866 | 0.896 | 67 | 131 | 0.731 |
+| val | seam-merged + per-class conf | 0.947 | 0.888 | 0.916 | 49 | 110 | 0.747 |
+| test | raw (conf 0.25) | 0.877 | 0.950 | 0.912 | 72 | 27 | 0.758 |
+| test | seam-merged (conf 0.25) | 0.920 | 0.937 | 0.928 | 44 | 34 | 0.758 |
+| test | seam-merged + global NMS (conf 0.25) | 0.931 | 0.928 | 0.929 | 37 | 39 | 0.766 |
+| test | seam-merged + per-class conf | 0.952 | 0.928 | 0.940 | 25 | 39 | 0.825 |

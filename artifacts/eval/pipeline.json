@@ -1,10 +1,10 @@
 {
-  "model": "group_split",
-  "imgsz": 768,
+  "model": "group_s1280",
+  "imgsz": 1280,
   "selected_by": "val mAP@50",
   "conf": {
-    "Player": 0.4,
-    "Referee": 0.4,
-    "Ball": 0.35
+    "Player": 0.45,
+    "Referee": 0.3,
+    "Ball": 0.45
   }
 }
