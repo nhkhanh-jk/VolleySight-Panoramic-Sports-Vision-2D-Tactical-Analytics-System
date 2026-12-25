@@ -25,3 +25,5 @@ artifacts/splits/
 artifacts/backgrounds/
 artifacts/runs/
 artifacts/eval/*.mp4
+
+CLAUDE.md
