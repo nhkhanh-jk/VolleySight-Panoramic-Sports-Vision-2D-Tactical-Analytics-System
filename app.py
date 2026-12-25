@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "src"))
 from data_split import DATA, OUT  # noqa: E402
 from detector import _device, predict_frame, weights  # noqa: E402
-from panorama import gt_boxes_global, index_frames, load_backgrounds, merge_seam_boxes, stitch  # noqa: E402
+from panorama import SEAMS, TILE, gt_boxes_global, index_frames, load_backgrounds, merge_seam_boxes, stitch  # noqa: E402
 from tactics import _CALIB, analyze, radar  # noqa: E402
 
 TEAM_BGR = {"TEAM_LEFT": (255, 120, 40), "TEAM_RIGHT": (60, 60, 230)}
@@ -28,7 +28,7 @@ def load_index():
     return index_frames()
 
 
-@st.cache_data
+@st.cache_resource  # ~45 anh nen (~80 MB): cache_resource tranh pickle/copy lai moi lan rerun
 def load_bg():
     return load_backgrounds()
 
@@ -44,7 +44,7 @@ def render_annotated_frame(pano, boxes, state, real=None, draw_seams=True):
     if real is not None:
         for t in range(5):
             if not real[t]:
-                cv2.rectangle(vis, (t * 768, 0), (t * 768 + 767, 767), (0, 0, 0), 6)
+                cv2.rectangle(vis, (t * TILE, 0), ((t + 1) * TILE - 1, TILE - 1), (0, 0, 0), 6)
     for p in state["players"]:
         x1, y1, x2, y2 = map(int, p["bbox_pano"])
         col = (0, 255, 255) if p["is_libero"] else TEAM_BGR[p["team"]]
@@ -58,7 +58,7 @@ def render_annotated_frame(pano, boxes, state, real=None, draw_seams=True):
             cv2.rectangle(vis, (int(x1), int(y1)), (int(x2), int(y2)), (0, 0, 255), 3)
             cv2.putText(vis, f"Ball {s:.2f}", (int(x1), max(20, int(y1) - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 255), 2)
     if draw_seams:
-        for x in (768, 1536, 2304, 3072):
+        for x in SEAMS:
             cv2.line(vis, (x, 0), (x, vis.shape[0] - 1), (255, 255, 0), 1)
     return vis
 
@@ -102,9 +102,9 @@ else:
     state = analyze(video_label, ts, boxes, pano)
     vis = render_annotated_frame(pano, boxes, state, real=real, draw_seams=True)
 
-st.image(cv2.cvtColor(vis, cv2.COLOR_BGR2RGB), caption=f"Frame Panorama ({video_label} @ {ts}s)", use_container_width=True)
+st.image(cv2.cvtColor(vis, cv2.COLOR_BGR2RGB), caption=f"Frame Panorama ({video_label} @ {ts}s)", width="stretch")
 c1, c2 = st.columns([3, 2])
-c1.image(cv2.cvtColor(radar(state), cv2.COLOR_BGR2RGB), caption="Radar 2D 18x9m + Voronoi (toi = vung trong > 2.5m)", use_container_width=True)
+c1.image(cv2.cvtColor(radar(state), cv2.COLOR_BGR2RGB), caption="Radar 2D 18x9m + Voronoi (toi = vung trong > 2.5m)", width="stretch")
 cc = state["court_control"]
 c2.metric("Trang thai", state["game_state"])
 c2.metric("Coverage doi trai / phai (%)", f"{cc['team_left_coverage_pct']} / {cc['team_right_coverage_pct']}")

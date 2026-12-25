@@ -5,12 +5,11 @@ python3 src/detector.py eval    # ablation -> artifacts/eval/ablation_results.md
 """
 import sys
 from collections import defaultdict
-from pathlib import Path
 
 import numpy as np
 
-from data_split import CLASSES, DATA, OUT, parse_name, read_boxes
-from panorama import SEAMS, TILE, merge_seam_boxes
+from data_split import CLASSES, DATA, OUT, parse_name
+from panorama import TILE, gt_boxes_global, merge_seam_boxes
 
 RUNS = OUT / "runs"
 SPLITS = OUT / "splits"
@@ -50,17 +49,24 @@ def val(name, split_name, split="test", **kw):
         batch=16, verbose=False, plots=False, **kw)
     b = m.box
     return {
-        "mAP50": b.map50, "mAP50-95": b.map,
+        "P": b.mp, "R": b.mr, "mAP50": b.map50, "mAP50-95": b.map,
         "AP50": dict(zip(CLASSES, b.ap50)),
         "recall": dict(zip(CLASSES, b.r)),
     }
 
 
+def _area(b):
+    return max(b[3] - b[1], 0) * max(b[4] - b[2], 0)
+
+
+def _inter(a, b):
+    """Dien tich giao cua 2 box [cls, x1, y1, x2, y2, ...]."""
+    return max(0, min(a[3], b[3]) - max(a[1], b[1])) * max(0, min(a[4], b[4]) - max(a[2], b[2]))
+
+
 def iou(a, b):
-    ix = max(0, min(a[3], b[3]) - max(a[1], b[1]))
-    iy = max(0, min(a[4], b[4]) - max(a[2], b[2]))
-    i = ix * iy
-    u = (a[3] - a[1]) * (a[4] - a[2]) + (b[3] - b[1]) * (b[4] - b[2]) - i
+    i = _inter(a, b)
+    u = _area(a) + _area(b) - i
     return i / u if u else 0
 
 
@@ -78,58 +84,76 @@ def match(preds, gts, thr=0.5):
     return tp, len(preds) - tp, len(gts) - tp
 
 
-def predict_frame(model, tiles, conf=0.25):
-    """tiles: {tile_idx: duong dan anh}. Tra ve box toan cuc [cls,x1,y1,x2,y2,score] (chua merge seam)."""
+def predict_frame(model, tiles, conf=0.25, imgsz=IMGSZ):
+    """tiles: {tile_idx: duong dan anh}. Tra ve box toan cuc [cls,x1,y1,x2,y2,score] (chua merge seam).
+    Ca frame (toi da 5 tile) chay trong 1 batch. x_global = t*768 + x_local."""
+    order = sorted(tiles)
+    if not order:
+        return []
+    results = model.predict([str(tiles[t]) for t in order], imgsz=imgsz, conf=conf,
+                            device=_device(), verbose=False)
     pred = []
-    for t, path in tiles.items():
-        r = model.predict(str(path), imgsz=IMGSZ, conf=conf, device=_device(), verbose=False)[0]
+    for t, r in zip(order, results):
         for (x1, y1, x2, y2), c, s in zip(r.boxes.xyxy.tolist(), r.boxes.cls.tolist(), r.boxes.conf.tolist()):
             pred.append([int(c), x1 + t * TILE, y1, x2 + t * TILE, y2, s])
     return pred
 
 
-def seam_ablation(name="group_split"):
-    """Test tiles -> box toan cuc. So sanh pred tho vs pred da gop seam, doi chieu GT da gop
-    (GT: moi vat the la 1 box, nen nua-nguoi o 2 tile cua pred tho bi tinh la FP/FN)."""
+def global_nms(boxes, iou_thr=0.45, iomin_thr=0.70):
+    """NMS cung lop tren ca panorama. CHI dung trong ablation de chung minh vi sao bi loai:
+    tren Val no lam giam F1 (xoa cau thu that dang che nhau)."""
+    kept = []
+    for b in sorted(boxes, key=lambda x: -x[5]):
+        dup = any(b[0] == k[0] and (iou(b, k) >= iou_thr or
+                                    _inter(b, k) / max(min(_area(b), _area(k)), 1e-6) >= iomin_thr)
+                  for k in kept)
+        if not dup:
+            kept.append(b)
+    return kept
+
+
+def seam_ablation(name="group_split", split="test"):
+    """Tile cua 1 split -> box toan cuc. So sanh pred tho / da gop seam / gop seam + NMS toan cuc,
+    doi chieu GT da gop seam (moi vat the 1 box => nua-nguoi o 2 tile cua pred tho bi tinh FP/FN).
+    GT KHONG qua NMS: cau thu che nhau la nguoi that."""
     from ultralytics import YOLO
     model = YOLO(str(weights(name)))
-    test_dir = SPLITS / "group_split" / "images" / "test"
     frames = defaultdict(dict)
-    for p in sorted(test_dir.glob("*.jpg")):
+    for p in sorted((SPLITS / "group_split" / "images" / split).glob("*.jpg")):
         v, ts, t = parse_name(p.stem)
-        frames[(v, ts)][t] = p
-    totals = {"raw": np.zeros(3), "merged": np.zeros(3)}
-    for key, tiles in frames.items():
-        gt = []
-        for t, path in tiles.items():
-            for c, xc, yc, w, h in read_boxes(DATA / f"{path.stem}.txt"):
-                gt.append([c, (xc - w / 2) * TILE + t * TILE, (yc - h / 2) * TILE,
-                           (xc + w / 2) * TILE + t * TILE, (yc + h / 2) * TILE, 1.0])
-        pred = predict_frame(model, tiles)
-        gt_m = merge_seam_boxes(gt)
-        totals["raw"] += match(pred, gt_m)
-        totals["merged"] += match(merge_seam_boxes(pred), gt_m)
+        frames[(v, ts)][t] = p.stem
+    variants = {"raw": lambda b: b, "seam-merged": merge_seam_boxes,
+                "seam-merged + global NMS": lambda b: global_nms(merge_seam_boxes(b))}
+    totals = {k: np.zeros(3) for k in variants}
+    for (v, ts), tiles in frames.items():
+        gt = merge_seam_boxes(gt_boxes_global(v, ts, frames))
+        pred = predict_frame(model, {t: DATA / f"{s}.jpg" for t, s in tiles.items()})
+        for k, fn in variants.items():
+            totals[k] += match(fn(pred), gt)
     res = {}
     for k, (tp, fp, fn) in totals.items():
-        res[k] = {"precision": tp / max(tp + fp, 1), "recall": tp / max(tp + fn, 1), "fp": int(fp)}
+        p, r = tp / max(tp + fp, 1), tp / max(tp + fn, 1)
+        res[k] = {"precision": p, "recall": r, "f1": 2 * p * r / max(p + r, 1e-9), "fp": int(fp), "fn": int(fn)}
     return res
 
 
 def evaluate():
-    rows = []
-    g_test = val("group_split", "group_split")
-    r_test = val("random_split", "random_split")
-    r_on_g = val("random_split", "group_split")  # model train random, thu tren tran chua tung thay
-    rows.append("## Ablation 1 - Scene leakage (test set)\n")
-    rows.append("| Train split | Test set | mAP@50 | mAP@50-95 |\n|---|---|---|---|")
-    rows.append(f"| random | random test (leak) | {r_test['mAP50']:.3f} | {r_test['mAP50-95']:.3f} |")
-    rows.append(f"| random | group test (tran moi) | {r_on_g['mAP50']:.3f} | {r_on_g['mAP50-95']:.3f} |")
-    rows.append(f"| group | group test (tran moi) | {g_test['mAP50']:.3f} | {g_test['mAP50-95']:.3f} |\n")
-
-    rows.append("## Per-class (group_split, test)\n")
-    rows.append("| Class | AP@50 | Recall |\n|---|---|---|")
-    for c in CLASSES:
-        rows.append(f"| {c} | {g_test['AP50'][c]:.3f} | {g_test['recall'][c]:.3f} |")
+    """Gate 2. Moi con so trong README/ablation_results.md deu sinh ra tu ham nay."""
+    fmt = lambda m: f"{m['P']:.3f} | {m['R']:.3f} | {m['mAP50']:.3f} | {m['mAP50-95']:.3f}"
+    g_val, r_val = val("group_split", "group_split", "val"), val("random_split", "random_split", "val")
+    g_test, r_test = val("group_split", "group_split"), val("random_split", "random_split")
+    r_on_g = val("random_split", "group_split")  # model train random, thu tren tran test cua group split
+    rows = ["# VolleySight - Ablation results (generated by `python3 src/detector.py eval`)\n",
+            "## Ablation 1 - Scene leakage (random vs video-grouped split)\n",
+            "| Train split | Eval set | Precision | Recall | mAP@50 | mAP@50-95 |\n|---|---|---|---|---|---|",
+            f"| random | random val (leaked arenas) | {fmt(r_val)} |",
+            f"| group | group val (2 unseen matches) | {fmt(g_val)} |",
+            f"| random | random test (leaked; only 32 balls) | {fmt(r_test)} |",
+            f"| random | group test (79/114 tiles in random train) | {fmt(r_on_g)} |",
+            f"| group | group test (unseen match) | {fmt(g_test)} |\n",
+            "## Per-class (group_split, test)\n",
+            "| Class | AP@50 | Recall |\n|---|---|---|"]
+    rows += [f"| {c} | {g_test['AP50'][c]:.3f} | {g_test['recall'][c]:.3f} |" for c in CLASSES]
 
     rows.append("\n## Ablation 2a - Small ball inference (group_split, test)\n")
     rows.append("| Inference | Ball AP@50 | Ball Recall | mAP@50 |\n|---|---|---|---|")
@@ -138,11 +162,12 @@ def evaluate():
         m = g_test if not kw else val("group_split", "group_split", **kw)
         rows.append(f"| {label} | {m['AP50']['Ball']:.3f} | {m['recall']['Ball']:.3f} | {m['mAP50']:.3f} |")
 
-    s = seam_ablation()
     rows.append("\n## Ablation 2b - Seam merging (panorama, IoU 0.5, conf 0.25)\n")
-    rows.append("| Predictions | Precision | Recall | FP |\n|---|---|---|---|")
-    for k in ("raw", "merged"):
-        rows.append(f"| {k} | {s[k]['precision']:.3f} | {s[k]['recall']:.3f} | {s[k]['fp']} |")
+    rows.append("Configuration chosen on **Val**; Test is report-only. GT is seam-merged only (no NMS).\n")
+    rows.append("| Split | Predictions | Precision | Recall | F1 | FP | FN |\n|---|---|---|---|---|---|---|")
+    for split in ("val", "test"):
+        for k, m in seam_ablation(split=split).items():
+            rows.append(f"| {split} | {k} | {m['precision']:.3f} | {m['recall']:.3f} | {m['f1']:.3f} | {m['fp']} | {m['fn']} |")
 
     (OUT / "eval").mkdir(parents=True, exist_ok=True)
     (OUT / "eval" / "ablation_results.md").write_text("\n".join(rows) + "\n")

@@ -37,24 +37,33 @@ def torso_lab(img, box):
     """Median Lab cua vung than tren (bo chan/tay/nen). Median chong nhieu da va nen."""
     _, x1, y1, x2, y2, _ = box
     w, h = x2 - x1, y2 - y1
-    crop = img[int(y1 + 0.18 * h):int(y1 + 0.50 * h), int(x1 + 0.25 * w):int(x2 - 0.25 * w)]
+    H, W = img.shape[:2]
+    ya, yb = (int(np.clip(v, 0, H)) for v in (y1 + 0.18 * h, y1 + 0.50 * h))
+    xa, xb = (int(np.clip(v, 0, W)) for v in (x1 + 0.25 * w, x2 - 0.25 * w))
+    crop = img[ya:yb, xa:xb]  # kep vao anh: box GT co the tran ra ngoai canvas (y1 < 0)
     if crop.size == 0:
         return np.zeros(3)
     lab = cv2.cvtColor(crop, cv2.COLOR_BGR2LAB).reshape(-1, 3).astype(np.float32)
     return np.median(lab, axis=0)
 
 
-def voronoi_half(points, x0):
-    """Luoi 90x90 (0.1m) cho nua san bat dau tai x0. Tra ve (dien tich moi nguoi m2, dead_zone_m2, coverage%)."""
+def voronoi_grid(points, x0):
+    """Luoi 90x90 (0.1m) cua nua san [x0, x0+9] x [0, 9] (grid Voronoi bang broadcasting).
+    Tra ve (owner[90,90] = chi so nguoi gan nhat, mind[90,90] = khoang cach toi nguoi do, met).
+    Hang = truc y, cot = truc x."""
     xs = x0 + CELL * (np.arange(90) + 0.5)
     ys = CELL * (np.arange(90) + 0.5)
-    gx, gy = np.meshgrid(xs, ys)
-    cells = np.stack([gx.ravel(), gy.ravel()], 1)
+    cells = np.stack(np.meshgrid(xs, ys), -1)                        # (90, 90, 2)
+    d = np.linalg.norm(cells[:, :, None, :] - np.asarray(points)[None, None], axis=3)
+    return d.argmin(2), d.min(2)
+
+
+def voronoi_half(points, x0):
+    """Tra ve (dien tich moi nguoi m2, dead_zone_m2, coverage%) cho nua san bat dau tai x0."""
     if len(points) == 0:
         return [], 81.0, 0.0
-    d = np.linalg.norm(cells[:, None, :] - points[None, :, :], axis=2)
-    owner, mind = d.argmin(1), d.min(1)
-    areas = np.bincount(owner, minlength=len(points)) * CELL * CELL
+    owner, mind = voronoi_grid(points, x0)
+    areas = np.bincount(owner.ravel(), minlength=len(points)) * CELL * CELL
     dead = float((mind > DEAD_ZONE_M).sum() * CELL * CELL)
     return areas.tolist(), dead, 100.0 * (1 - dead / 81.0)
 
@@ -139,18 +148,12 @@ def radar(state, scale=50, margin=3):
         pts = [p for p in state["players"] if p["team"] == f"TEAM_{side}" and xh - 1 <= p["court_2d_m"][0] <= xh + 10]
         if not pts:
             continue
-        xs = xh + CELL * (np.arange(90) + 0.5)
-        ys = CELL * (np.arange(90) + 0.5)
-        gx, gy = np.meshgrid(xs, ys)
-        P = np.array([p["court_2d_m"] for p in pts])
-        d = np.linalg.norm(np.stack([gx, gy], -1)[:, :, None, :] - P[None, None], axis=3)
-        owner, mind = d.argmin(2), d.min(2)
-        shade = np.array(colors[f"TEAM_{side}"], np.float32)
-        for r in range(0, 90):
-            for c in range(0, 90):
-                col = shade * (0.35 + 0.1 * (owner[r, c] % 4)) if mind[r, c] <= DEAD_ZONE_M else (20, 20, 20)
-                a, b = px(xh + c * CELL, r * CELL), px(xh + (c + 1) * CELL, (r + 1) * CELL)
-                cv2.rectangle(img, a, b, tuple(int(v) for v in col), -1)
+        owner, mind = voronoi_grid([p["court_2d_m"] for p in pts], xh)
+        # Moi o Voronoi mot sac do khac nhau cua mau doi; vung trong (> DEAD_ZONE_M) to den
+        grid = np.array(colors[f"TEAM_{side}"], np.float32) * (0.35 + 0.1 * (owner % 4))[..., None]
+        grid[mind > DEAD_ZONE_M] = (20, 20, 20)
+        (ax, ay), (bx, by) = px(xh, 0), px(xh + 9, COURT_H)
+        img[ay:by, ax:bx] = cv2.resize(grid.astype(np.uint8), (bx - ax, by - ay), interpolation=cv2.INTER_NEAREST)
     cv2.rectangle(img, px(0, 0), px(COURT_W, COURT_H), (255, 255, 255), 2)
     cv2.line(img, px(9, 0), px(9, COURT_H), (255, 255, 255), 3)
     for x in (6, 12):

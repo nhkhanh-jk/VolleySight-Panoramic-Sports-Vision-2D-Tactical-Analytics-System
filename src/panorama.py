@@ -7,12 +7,12 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-
 from data_split import DATA, OUT, parse_name, read_boxes
 
 TILE = 768
 N_TILES = 5
 SEAMS = tuple(TILE * t for t in range(1, N_TILES))  # (768, 1536, 2304, 3072)
+GT_SEAM_PAIRS = 66  # so cap box bi cat doi trong nhan that (delta_x=12, IoU_y>=0.3)
 BG_DIR = OUT / "backgrounds"
 
 
@@ -27,15 +27,17 @@ def index_frames():
 
 def build_backgrounds(frames):
     """Median theo thoi gian cua tung (video, tile). Camera co dinh nen nen san giu nguyen,
-    con nguoi di chuyen => median loai bo ho. Tile nao chi co 1-2 anh thi median kem sach hon."""
+    con nguoi di chuyen => median loai bo ho. Tile nao chi co 1-2 anh thi median kem sach hon.
+    Xu ly tung nhom (video, tile) mot => RAM chi giu ~40 anh/lan thay vi ca 1,051 anh."""
     BG_DIR.mkdir(parents=True, exist_ok=True)
-    stacks = defaultdict(list)
+    groups = defaultdict(list)
     for (v, _), tiles in frames.items():
         for t, stem in tiles.items():
-            stacks[(v, t)].append(cv2.imread(str(DATA / f"{stem}.jpg")))
+            groups[(v, t)].append(stem)
     bg = {}
-    for (v, t), imgs in stacks.items():
-        bg[(v, t)] = np.median(np.stack(imgs), axis=0).astype(np.uint8)
+    for (v, t), stems in groups.items():
+        stack = np.stack([cv2.imread(str(DATA / f"{s}.jpg")) for s in stems])
+        bg[(v, t)] = np.median(stack, axis=0).astype(np.uint8)
         cv2.imwrite(str(BG_DIR / f"{v}_{t}.jpg"), bg[(v, t)])
     return bg
 
@@ -76,42 +78,36 @@ def gt_boxes_global(video_id, timestamp, frames):
 
 
 def merge_seam_boxes(boxes, seams=SEAMS, delta_x=12, iou_y_thresh=0.3):
-    """Gop cac cap box cung lop bi cat doi o duong noi + khu box trung lap tren panorama.
-    box = [cls, x1, y1, x2, y2, score]. Dieu kien: mep phai box trai cach seam <= delta_x,
-    mep trai box phai cach seam <= delta_x, IoU theo truc doc >= iou_y_thresh."""
+    """Gop cac cap box cung lop bi cat doi o duong noi (CONTEXT.md 3.2). box = [cls, x1, y1, x2, y2, score].
+
+    Cap ung vien tai seam s: mep phai box trai cach s <= delta_x, mep trai box phai cach s <= delta_x,
+    cung lop, IoU theo truc doc >= iou_y_thresh. Ghep 1-1, uu tien cap co IoU_y cao nhat.
+    So box giam di == so cap da gop (khong co NMS toan cuc: NMS IoMin tung xoa ~180 cau thu
+    that dang dung che nhau trong GT).
+    """
     boxes = [list(b) for b in boxes]
     for s in seams:
-        left = [b for b in boxes if b[0] != 2 and 0 <= s - b[3] <= delta_x]
-        right = [b for b in boxes if b[0] != 2 and 0 <= b[1] - s <= delta_x]
-        used = set()
-        for l in left:
-            for r in right:
-                if id(r) in used or l[0] != r[0]:
+        left = [i for i, b in enumerate(boxes) if 0 <= s - b[3] <= delta_x]
+        right = [j for j, b in enumerate(boxes) if 0 <= b[1] - s <= delta_x]
+        cands = []
+        for i in left:
+            for j in right:
+                l, r = boxes[i], boxes[j]
+                if l[0] != r[0]:
                     continue
                 inter = max(0, min(l[4], r[4]) - max(l[2], r[2]))
                 union = (l[4] - l[2]) + (r[4] - r[2]) - inter
                 if union > 0 and inter / union >= iou_y_thresh:
-                    boxes.remove(l)
-                    boxes.remove(r)
-                    boxes.append([l[0], l[1], min(l[2], r[2]), r[3], max(l[4], r[4]), max(l[5], r[5])])
-                    used.add(id(r))
-                    break
-    # Global 2D NMS (IoU >= 0.45 hoac IoMin >= 0.70) de loai bo 2 box chong/long nhau tren cung 1 nguoi
-    kept = []
-    for b in sorted(boxes, key=lambda x: -x[5]):
-        dup = False
-        ab = max((b[3] - b[1]) * (b[4] - b[2]), 1e-6)
-        for k in kept:
-            if b[0] != k[0]:
+                    cands.append((inter / union, i, j))
+        used, merged = set(), []
+        for _, i, j in sorted(cands, reverse=True):
+            if i in used or j in used:
                 continue
-            inter = max(0, min(b[3], k[3]) - max(b[1], k[1])) * max(0, min(b[4], k[4]) - max(b[2], k[2]))
-            ak = max((k[3] - k[1]) * (k[4] - k[2]), 1e-6)
-            if inter / (ab + ak - inter) >= 0.45 or inter / min(ab, ak) >= 0.70:
-                dup = True
-                break
-        if not dup:
-            kept.append(b)
-    return kept
+            used |= {i, j}
+            l, r = boxes[i], boxes[j]
+            merged.append([l[0], l[1], min(l[2], r[2]), r[3], max(l[4], r[4]), max(l[5], r[5])])
+        boxes = [b for k, b in enumerate(boxes) if k not in used] + merged
+    return boxes
 
 
 def draw(canvas, boxes, real=None):
@@ -134,16 +130,15 @@ if __name__ == "__main__":
     assert len(frames) == 309
     bg = build_backgrounds(frames)
 
-    # Moi cap box cat doi trong nhan that phai duoc gop thanh 1 (122 cap)
+    # Gate 1: moi cap box cat doi trong nhan that phai duoc gop thanh 1
     total_before = total_after = 0
     for (v, ts) in frames:
         gt = gt_boxes_global(v, ts, frames)
-        merged = merge_seam_boxes(gt)
         total_before += len(gt)
-        total_after += len(merged)
+        total_after += len(merge_seam_boxes(gt))
     pairs = total_before - total_after
     print(f"box truoc gop={total_before} sau gop={total_after} => da gop {pairs} cap")
-    assert pairs >= 50, pairs  # thuc te do duoc 66 cap (so 122 ban dau la uoc luong long, da sua)
+    assert pairs == GT_SEAM_PAIRS, pairs
 
     # Anh minh hoa: frame co nhieu tile nhat + co cap box bi cat
     best = None

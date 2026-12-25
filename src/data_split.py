@@ -26,30 +26,37 @@ def parse_name(stem):
     return video_id, float(ts), int(tile)
 
 
-def read_boxes(txt_path):
-    """Doc file nhan YOLO. File rong (0 dong) tra ve [] - day la mau am hop le."""
+def read_boxes(txt_path, dedup=True):
+    """Doc file nhan YOLO -> [(cls, xc, yc, w, h)]. File rong (0 dong) tra ve [] - mau am hop le.
+
+    dedup=True bo cac dong trung y het: 3 file cua frame manyjMqPB-2928.567 (tile 1,2,3) bi
+    lap moi dong 30 lan khi xuat nhan (406 dong thua). Ultralytics cung tu bo dong trung khi train,
+    nen dedup o day giu cho moi phep dem/danh gia cua ta khop voi du lieu model thuc su hoc.
+    """
     boxes = []
     for line in txt_path.read_text().splitlines():
         if line.strip():
             c, xc, yc, w, h = line.split()
             boxes.append((int(c), float(xc), float(yc), float(w), float(h)))
-    return boxes
+    return list(dict.fromkeys(boxes)) if dedup else boxes
 
 
 def audit():
-    """Quet toan bo du lieu, tra ve thong ke + danh sach stem."""
+    """Quet toan bo du lieu. Tra ve (stems, per_video, empty, raw_lines).
+    per_video dem box DUY NHAT; raw_lines la tong so dong trong file nhan (ke ca dong trung)."""
     stems = sorted(p.stem for p in DATA.glob("*.jpg"))
     per_video = defaultdict(lambda: {"tiles": 0, "boxes": Counter()})
-    empty = []
+    empty, raw_lines = [], 0
     for s in stems:
         video_id, _, _ = parse_name(s)
+        raw_lines += len(read_boxes(DATA / f"{s}.txt", dedup=False))
         boxes = read_boxes(DATA / f"{s}.txt")
         if not boxes:
             empty.append(s)
         per_video[video_id]["tiles"] += 1
         for b in boxes:
             per_video[video_id]["boxes"][CLASSES[b[0]]] += 1
-    return stems, per_video, empty
+    return stems, per_video, empty, raw_lines
 
 
 def assign_group_split(stems):
@@ -102,16 +109,19 @@ def videos_of(stems):
 
 
 if __name__ == "__main__":
-    stems, per_video, empty = audit()
+    stems, per_video, empty, raw_lines = audit()
     total_boxes = Counter()
     for v in per_video.values():
         total_boxes.update(v["boxes"])
 
-    print(f"anh: {len(stems)} | video: {len(per_video)} | box: {sum(total_boxes.values())}")
+    n_unique = sum(total_boxes.values())
+    print(f"anh: {len(stems)} | video: {len(per_video)} | dong nhan: {raw_lines} | box duy nhat: {n_unique}"
+          f" ({raw_lines - n_unique} dong trung bi bo)")
     print("box theo lop:", dict(total_boxes))
     print("file nhan rong:", empty)
     assert len(stems) == 1051
-    assert sum(total_boxes.values()) == 5190
+    assert raw_lines == 5190 and n_unique == 4784
+    assert dict(total_boxes) == {"Player": 3672, "Referee": 747, "Ball": 365}
     assert len(empty) == 2
 
     group = assign_group_split(stems)
@@ -134,6 +144,7 @@ if __name__ == "__main__":
     (OUT / "eval").mkdir(parents=True, exist_ok=True)
     (OUT / "eval" / "dataset_audit.json").write_text(json.dumps({
         "images": len(stems),
+        "label_lines_raw": raw_lines,
         "boxes": dict(total_boxes),
         "empty_labels": empty,
         "per_video": {v: {"tiles": d["tiles"], "boxes": dict(d["boxes"])} for v, d in per_video.items()},

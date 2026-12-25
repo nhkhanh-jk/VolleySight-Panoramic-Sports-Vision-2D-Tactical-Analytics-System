@@ -6,12 +6,12 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 from data_split import assign_group_split, audit, parse_name, read_boxes, videos_of, DATA  # noqa: E402
-from panorama import gt_boxes_global, index_frames, merge_seam_boxes  # noqa: E402
+from panorama import GT_SEAM_PAIRS, gt_boxes_global, index_frames, merge_seam_boxes, stitch  # noqa: E402
 from tactics import get_H, project, voronoi_half  # noqa: E402
 
 
 def test_group_split_has_no_shared_video():
-    stems, _, empty = audit()
+    stems, _, empty, _ = audit()
     sp = assign_group_split(stems)
     assert videos_of(sp["train"]).isdisjoint(videos_of(sp["val"]) | videos_of(sp["test"]))
     assert videos_of(sp["val"]).isdisjoint(videos_of(sp["test"]))
@@ -20,6 +20,14 @@ def test_group_split_has_no_shared_video():
 
 def test_empty_label_file_parses():
     assert read_boxes(DATA / "maJM7QoN7-2935.532_4.txt") == []
+    assert read_boxes(DATA / "maJM7QoN7-2945.532_4.txt") == []
+
+
+def test_read_boxes_drops_repeated_label_lines():
+    # frame nay bi xuat nhan lap moi dong 30 lan
+    f = DATA / "manyjMqPB-2928.567_2.txt"
+    assert len(read_boxes(f, dedup=False)) == 300
+    assert len(read_boxes(f)) == 10
 
 
 def test_seam_merge_joins_split_box_and_keeps_others():
@@ -32,10 +40,28 @@ def test_seam_merge_joins_split_box_and_keeps_others():
     assert (m[1], m[3]) == (700, 820)
 
 
+def test_seam_merge_keeps_occluded_players_and_identical_boxes():
+    # 2 cau thu dung che nhau (khong o seam) la 2 nguoi that -> khong duoc xoa
+    a, b = [0, 1000, 100, 1080, 300, 0.9], [0, 1010, 130, 1085, 320, 0.8]
+    assert len(merge_seam_boxes([a, b])) == 2
+    # box trung y het nhau ngoai seam khong bi dung cham; cap o seam van duoc gop dung 1 lan
+    left, right = [0, 700, 100, 768, 300, 0.9], [0, 768, 110, 820, 310, 0.8]
+    out = merge_seam_boxes([a, list(a), left, right])
+    assert len(out) == 3 and sum(o == a for o in out) == 2
+
+
 def test_seam_merge_on_real_data():
     frames = index_frames()
     removed = sum(len(g) - len(merge_seam_boxes(g)) for g in (gt_boxes_global(v, t, frames) for v, t in frames))
-    assert removed >= 50
+    assert removed == GT_SEAM_PAIRS == 66
+
+
+def test_stitch_marks_missing_tiles():
+    frames = index_frames()
+    key = next(k for k in sorted(frames) if k[0] == "maJM7QoN7")  # tran nay khong co tile _0
+    pano, real = stitch(*key, frames, bg={})
+    assert pano.shape == (768, 3840, 3)
+    assert not real[0] and real.tolist() == [t in frames[key] for t in range(5)]
 
 
 def test_homography_maps_calibration_corners():
