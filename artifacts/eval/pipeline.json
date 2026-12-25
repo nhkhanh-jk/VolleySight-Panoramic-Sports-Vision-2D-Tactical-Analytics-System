@@ -1,0 +1,10 @@
+{
+  "model": "group_split",
+  "imgsz": 768,
+  "selected_by": "val mAP@50",
+  "conf": {
+    "Player": 0.4,
+    "Referee": 0.4,
+    "Ball": 0.35
+  }
+}

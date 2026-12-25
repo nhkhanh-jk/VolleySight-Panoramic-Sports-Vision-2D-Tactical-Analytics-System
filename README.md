@@ -15,9 +15,9 @@
    - Proves empirically that naive random image splitting leaks static arena backgrounds across `5.0s` intervals, inflating validation `mAP@50` by **`+5.0%`** (`0.894 → 0.944`) and `mAP@50-95` by **`+13.9%`** (`0.469 → 0.608`).
 2. **Panoramic Canvas Reconstruction & Cross-Tile Seam Merging (`src/panorama.py`):**
    - Recovers missing unannotated outer tiles (`_0`, `_4`) via per-video **Temporal Median Background Modeling** (`3840 × 768`).
-   - Fuses **66 boundary-split objects** across tile seams (`x ∈ {768, 1536, 2304, 3072}`) using 1D vertical IoU (`IoU_y >= 0.30, delta_x <= 12 px`). With the configuration chosen on the validation split, panoramic precision on the test match rises from **`83.1%` to `86.6%`** and false positives drop by **`24.8%`** (`105 → 79`).
+   - Fuses **66 boundary-split objects** across tile seams (`x ∈ {768, 1536, 2304, 3072}`) using 1D vertical IoU (`IoU_y >= 0.30, delta_x <= 12 px`), then applies per-class confidence thresholds tuned on the validation split. On the held-out test match, panoramic precision rises from **`83.1%` to `91.2%`**, false positives drop **`105 → 49` (`-53%`)**, and F1 goes **`0.891 → 0.928`** with recall nearly unchanged (`0.961 → 0.944`).
 3. **Small-Object (`Ball`) Detection (`src/detector.py`):**
-   - Fine-tunes `YOLO11s` at native `768 × 768` resolution with Copy-Paste (`0.3`) and Mosaic (`1.0`) augmentation.
+   - Fine-tunes `YOLO11s` at native `768 × 768` resolution with Mosaic (`1.0`) and scale (`0.5`) augmentation. (Copy-Paste was dropped: Ultralytics only applies it with segmentation masks, so on box-only labels it was a silent no-op.)
    - Achieves **`0.928 mAP@50`** on held-out test video (`Player`: `0.989 AP@50`, `Referee`: `0.977 AP@50`, `Ball`: `0.817 AP@50` standard / **`0.863 AP@50`** with `1152px` high-res inference, which however lowers `Ball` recall from `0.756` to `0.644`).
 4. **Annotation-Free Tactical Intelligence (`src/tactics.py`):**
    - Projects player ground-contact points (`foot_pano`) via 4-point planar **Homography** onto standard FIVB `18.0m × 9.0m` court coordinates.
@@ -49,19 +49,21 @@ Random splitting inflates validation `mAP@50` by **`+5.0`** points and `mAP@50-9
 
 Higher resolution and TTA rank balls better (higher AP) but find fewer of them at the default threshold (lower recall): a trade-off, not a free win.
 
-### 2.3 Cross-Tile Seam Fusion (panorama, `IoU >= 0.5`, `conf >= 0.25`)
-Configuration chosen on **Val**; Test is reported once. Ground truth is seam-merged only (occluded players are kept).
+### 2.3 Cross-Tile Seam Fusion & Per-Class Confidence (panorama, `IoU >= 0.5`)
+Every choice below was made on **Val**; Test is reported once. Ground truth is seam-merged only (occluded players are kept). Per-class thresholds tuned on Val: `Player 0.40`, `Referee 0.40`, `Ball 0.35`.
 
-| Split | Post-Processing | Precision | Recall | F1 | FP | FN |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| Val | Raw per-tile predictions | 0.870 | 0.920 | 0.894 | 135 | 78 |
-| Val | **Seam merge** | **0.898** | 0.903 | **0.901** | 100 | 95 |
-| Val | Seam merge + global NMS (rejected) | 0.901 | 0.878 | 0.889 | 94 | 120 |
-| Test | Raw per-tile predictions | 0.831 | 0.961 | 0.891 | 105 | 21 |
-| Test | **Seam merge** | **0.866** | 0.946 | **0.904** | **79** | 29 |
-| Test | Seam merge + global NMS (not selected) | 0.900 | 0.939 | 0.919 | 56 | 33 |
+| Split | Post-Processing | Precision | Recall | F1 | FP | FN | `Ball` F1 |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| Val | Raw per-tile predictions (conf 0.25) | 0.870 | 0.920 | 0.894 | 135 | 78 | 0.755 |
+| Val | Seam merge (conf 0.25) | 0.898 | 0.903 | 0.901 | 100 | 95 | 0.755 |
+| Val | Seam merge + global NMS (rejected) | 0.901 | 0.878 | 0.889 | 94 | 120 | 0.755 |
+| Val | **Seam merge + per-class conf** | **0.942** | 0.888 | **0.914** | **54** | 110 | **0.760** |
+| Test | Raw per-tile predictions (conf 0.25) | 0.831 | 0.961 | 0.891 | 105 | 21 | 0.760 |
+| Test | Seam merge (conf 0.25) | 0.866 | 0.946 | 0.904 | 79 | 29 | 0.760 |
+| Test | Seam merge + global NMS (not selected) | 0.900 | 0.939 | 0.919 | 56 | 33 | 0.760 |
+| Test | **Seam merge + per-class conf** | **0.912** | 0.944 | **0.928** | **49** | 30 | **0.796** |
 
-Global NMS happens to score higher on Test, but it was rejected because it lowers F1 on Val; picking it from Test numbers would leak the test set into model selection.
+Global NMS was rejected because it lowers F1 on Val (it deletes real, mutually occluding players). A 768 px crop centred on each seam was also tried and rejected (Val F1 `0.910` < `0.914`). The selected model and thresholds are written to `artifacts/eval/pipeline.json` and used by the dashboard and the demo video.
 
 ---
 
@@ -74,7 +76,7 @@ python3 src/data_split.py
 # 2. Reconstruct per-video temporal median backgrounds & verify seam merging
 python3 src/panorama.py
 
-# 3. Evaluate trained YOLO11s models & regenerate ablation tables
+# 3. Select model + per-class thresholds on Val, regenerate ablation tables & pipeline.json
 python3 src/detector.py eval
 
 # 4. Run 2D Homography, CIE-Lab Team/Libero clustering & Voronoi self-check
@@ -106,7 +108,7 @@ Volleyball/
 │   ├── detector.py               # YOLO11s training, multi-scale inference & seam ablation
 │   └── tactics.py                # CIE-Lab K-Means team/libero clustering, 2D homography & Voronoi
 ├── tests/
-│   └── test_pipeline.py          # Automated verification suite (9/9 passing)
+│   └── test_pipeline.py          # Automated verification suite (11/11 passing)
 ├── colab/
 │   └── train_colab.ipynb         # Turnkey A100 Colab training notebook
 ├── app.py                        # Interactive Streamlit dashboard (Panorama + 2D Radar + JSON)
