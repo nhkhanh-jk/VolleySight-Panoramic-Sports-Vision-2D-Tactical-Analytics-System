@@ -20,13 +20,18 @@ PIPELINE = OUT / "eval" / "pipeline.json"   # cau hinh suy luan da chon tren Val
 IMGSZ = 768
 CONF_GRID = tuple(round(0.05 * k, 2) for k in range(1, 15))   # 0.05 .. 0.70
 
-# ten run -> (split de train, weights khoi tao, imgsz). Chi khac nhau imgsz / co model de so sanh sach.
+# ten run -> (split de train, weights khoi tao, imgsz, epochs GPU, seed). Moi lan chi doi 1 yeu to de so sanh sach.
 RECIPES = {
-    "group_split": ("group_split", "yolo11s.pt", 768),    # baseline
-    "random_split": ("random_split", "yolo11s.pt", 768),  # chi de chung minh leak
-    "group_s1024": ("group_split", "yolo11s.pt", 1024),   # bong 33px -> ~44px khi upscale
-    "group_s1280": ("group_split", "yolo11s.pt", 1280),
-    "group_m1024": ("group_split", "yolo11m.pt", 1024),
+    "group_split": ("group_split", "yolo11s.pt", 768, 40, 0),    # baseline
+    "random_split": ("random_split", "yolo11s.pt", 768, 40, 0),  # chi de chung minh leak
+    "group_s1024": ("group_split", "yolo11s.pt", 1024, 40, 0),   # bong 33px -> ~44px khi upscale
+    "group_s1280": ("group_split", "yolo11s.pt", 1280, 40, 0),
+    "group_m1024": ("group_split", "yolo11m.pt", 1024, 40, 0),
+    # best epoch cua cac run 40 epoch nam o 39-40 -> co the chua hoi tu. 2 seed de do nhieu khi chon model.
+    "group_s768_e80": ("group_split", "yolo11s.pt", 768, 80, 0),
+    "group_s768_e80_seed1": ("group_split", "yolo11s.pt", 768, 80, 1),
+    "group_s1280_e80": ("group_split", "yolo11s.pt", 1280, 80, 0),
+    "group_s1280_e80_seed1": ("group_split", "yolo11s.pt", 1280, 80, 1),
 }
 
 
@@ -42,15 +47,15 @@ def weights(name):
 
 def train(name):
     from ultralytics import YOLO
-    split, base, imgsz = RECIPES[name]
+    split, base, imgsz, epochs, seed = RECIPES[name]
     gpu = _device() == "cuda"
-    # A100: batch 16, 40 epoch (giong baseline). Mac MPS: batch 8, 25 epoch.
+    # GPU: batch 16, so epoch theo recipe. Mac MPS: batch 8, 25 epoch.
     # Khong dung copy_paste: Ultralytics chi copy-paste khi co nhan segmentation -> voi nhan bbox la no-op.
     # best.pt = epoch co fitness tot nhat tren Val (group val) => early stopping hop le, khong cham Test.
     YOLO(base).train(
-        data=str(SPLITS / split / "data.yaml"), imgsz=imgsz, epochs=40 if gpu else 25, batch=16 if gpu else 8,
+        data=str(SPLITS / split / "data.yaml"), imgsz=imgsz, epochs=epochs if gpu else 25, batch=16 if gpu else 8,
         device=_device(), project=str(RUNS), name=name, exist_ok=True, workers=2,
-        mosaic=1.0, scale=0.5, patience=15, seed=0,
+        mosaic=1.0, scale=0.5, patience=15, seed=seed,
     )
 
 
@@ -59,9 +64,11 @@ def val(name, split="test", data=None, **kw):
     from ultralytics import YOLO
     data = data or RECIPES[name][0]
     kw.setdefault("imgsz", RECIPES[name][2])
+    # MPS (M1 16GB) batch 16 o imgsz > 768 tran bo nho -> metric sai ma khong bao loi (m1024: 0.163 vs 0.871)
+    kw.setdefault("batch", 16 if _device() != "mps" or kw["imgsz"] <= IMGSZ else 2)
     m = YOLO(str(weights(name))).val(
         data=str(SPLITS / data / "data.yaml"), split=split, device=_device(),
-        batch=16, verbose=False, plots=False, project=str(RUNS / "_val"), name="val", exist_ok=True, **kw)
+        verbose=False, plots=False, project=str(RUNS / "_val"), name="val", exist_ok=True, **kw)
     b = m.box
     return {
         "P": b.mp, "R": b.mr, "mAP50": b.map50, "mAP50-95": b.map,
@@ -142,15 +149,22 @@ def global_nms(boxes, iou_thr=0.45, iomin_thr=0.70):
 
 
 @cache
-def _panorama_preds(name, split):
-    """[(pred conf>=0.05 chua merge, GT da gop seam)] cho moi frame cua split (group_split).
-    Du doan 1 lan o conf thap roi loc lai = giong het du doan o conf cao hon (NMS xet theo score)."""
-    from ultralytics import YOLO
-    model = YOLO(str(weights(name)))
+def _frames(split):
+    """{(video_id, timestamp): {tile_idx: stem}} cua split trong group_split (thu tu co dinh)."""
     frames = defaultdict(dict)
     for p in sorted((SPLITS / "group_split" / "images" / split).glob("*.jpg")):
         v, ts, t = parse_name(p.stem)
         frames[(v, ts)][t] = p.stem
+    return frames
+
+
+@cache
+def _panorama_preds(name, split):
+    """[(pred conf>=0.05 chua merge, GT da gop seam)] cho moi frame cua split (thu tu = _frames(split)).
+    Du doan 1 lan o conf thap roi loc lai = giong het du doan o conf cao hon (NMS xet theo score)."""
+    from ultralytics import YOLO
+    model = YOLO(str(weights(name)))
+    frames = _frames(split)
     return [(predict_frame(model, {t: DATA / f"{s}.jpg" for t, s in tiles.items()}, conf=0.05,
                            imgsz=RECIPES[name][2]),
              merge_seam_boxes(gt_boxes_global(v, ts, frames)))
@@ -200,21 +214,63 @@ def seam_ablation(name, split, tuned):
     return res
 
 
+def seam_label_audit(name, split, tuned, save=None):
+    """Box Player da gop seam nhung khong khop GT (IoU < 0.5): bao nhieu ca do GT chi gan nhan 1 nua nguoi?
+    'Mot phia' = phan box cat o 1 ben seam khop 1 box GT (IoU >= 0.5), ben kia khong co GT nao (IoU < 0.3).
+    Moi ca nhu vay bi tinh 1 FP + 1 FN du box gop bao tron nguoi. Chi la chan doan, khong doi cach cham.
+    save: duong dan anh luoi crop (do = box gop, xanh = GT, cyan = seam)."""
+    import cv2
+    from panorama import SEAMS, load_backgrounds, stitch
+    frames, bg = _frames(split), (load_backgrounds() if save else None)
+    n = one = 0
+    crops = []
+    for (key, _), (pred, gt) in zip(frames.items(), _panorama_preds(name, split)):
+        gts = [g for g in gt if g[0] == 0]
+        for m in merge_seam_boxes(apply_conf(pred, tuned)):
+            s = next((s for s in SEAMS if m[1] < s < m[3]), None)
+            if m[0] != 0 or s is None or any(iou(m, g) >= 0.5 for g in gts):
+                continue
+            n += 1
+            sides = [max([iou(h, g) for g in gts] or [0])
+                     for h in ([0, m[1], m[2], s, m[4]], [0, s, m[2], m[3], m[4]])]
+            one += max(sides) >= 0.5 and min(sides) < 0.3
+            if save:
+                img = stitch(*key, frames, bg)[0]
+                x0, y0, y1 = s - 110, int(max(0, m[2] - 40)), int(min(TILE, m[4] + 40))
+                c = img[y0:y1, x0:s + 110].copy()
+                for g in gts:
+                    cv2.rectangle(c, (int(g[1]) - x0, int(g[2]) - y0), (int(g[3]) - x0, int(g[4]) - y0), (0, 255, 0), 2)
+                cv2.rectangle(c, (int(m[1]) - x0, int(m[2]) - y0), (int(m[3]) - x0, int(m[4]) - y0), (0, 0, 255), 1)
+                cv2.line(c, (110, 0), (110, c.shape[0]), (255, 255, 0), 1)
+                crops.append(cv2.resize(c, (220, 300)))
+    if crops:
+        crops += [np.zeros_like(crops[0])] * (-len(crops) % 8)
+        assert cv2.imwrite(str(save), np.vstack([np.hstack(crops[i:i + 8]) for i in range(0, len(crops), 8)]))
+    return n, one
+
+
 def evaluate():
     """Gate 2. Moi con so trong README/ablation_results.md deu sinh ra tu ham nay.
     Model va nguong chon tren VAL; Test chi bao cao cho cau hinh da chon."""
     fmt = lambda m: f"{m['P']:.3f} | {m['R']:.3f} | {m['mAP50']:.3f} | {m['mAP50-95']:.3f}"
     rows = ["# VolleySight - Ablation results (generated by `python3 src/detector.py eval`)\n"]
+    (OUT / "eval").mkdir(parents=True, exist_ok=True)
 
     # 0. Chon model: ung vien group_* da co weights, xep theo mAP@50 tren Val
     cands = {n: val(n, "val") for n in RECIPES if n.startswith("group") and weights(n).exists()}
     best = max(cands, key=lambda n: cands[n]["mAP50"])
     imgsz = RECIPES[best][2]
     rows += ["## Model selection (group val, 2 unseen matches)\n",
-             "| Run | Base | imgsz | Precision | Recall | mAP@50 | mAP@50-95 | Ball AP@50 |",
-             "|---|---|---|---|---|---|---|---|"]
-    rows += [f"| {n}{' **(selected)**' if n == best else ''} | {RECIPES[n][1]} | {RECIPES[n][2]} | {fmt(m)} | "
-             f"{m['AP50']['Ball']:.3f} |" for n, m in cands.items()]
+             "| Run | Base | imgsz | Epochs | Seed | Precision | Recall | mAP@50 | mAP@50-95 | Ball AP@50 |",
+             "|---|---|---|---|---|---|---|---|---|---|"]
+    rows += [f"| {n}{' **(selected)**' if n == best else ''} | {RECIPES[n][1]} | {RECIPES[n][2]} | {RECIPES[n][3]} | "
+             f"{RECIPES[n][4]} | {fmt(m)} | {m['AP50']['Ball']:.3f} |" for n, m in cands.items()]
+    by_cfg = defaultdict(list)   # cung (base, imgsz, epochs), khac seed -> do nhieu khi chon model
+    for n, m in cands.items():
+        by_cfg[RECIPES[n][1:4]].append(m["mAP50"])
+    spread = [f"{b} @ {i}, {e} ep: {min(v):.3f}-{max(v):.3f} (n={len(v)})"
+              for (b, i, e), v in by_cfg.items() if len(v) > 1]
+    rows.append("\nSeed spread (Val mAP@50): " + ("; ".join(spread) or "only one seed per configuration."))
 
     # 1. Leakage: cung cong thuc (yolo11s, 768), chi khac cach chia
     g_test = val("group_split")
@@ -250,7 +306,15 @@ def evaluate():
             rows.append(f"| {split} | {k} | {m['precision']:.3f} | {m['recall']:.3f} | {m['f1']:.3f} | "
                         f"{m['fp']} | {m['fn']} | {m['ball_f1']:.3f} |")
 
-    (OUT / "eval").mkdir(parents=True, exist_ok=True)
+    rows += ["\n## Seam label audit (" + best + ", per-class conf)\n",
+             "Merged `Player` boxes that match no GT box (IoU < 0.5), and how many of them hit a **one-sided GT label** "
+             "(the person crosses the seam but is annotated only in one tile). Each such case costs 1 FP + 1 FN. "
+             "Val crops: `artifacts/eval/seam_label_audit_val.jpg` (red = merged prediction, green = GT, cyan = seam).\n",
+             "| Split | Unmatched merged Player boxes | One-sided GT label |\n|---|---|---|"]
+    for split in ("val", "test"):
+        n, one = seam_label_audit(best, split, tuned, OUT / "eval" / "seam_label_audit_val.jpg" if split == "val" else None)
+        rows.append(f"| {split} | {n} | {one} |")
+
     (OUT / "eval" / "ablation_results.md").write_text("\n".join(rows) + "\n")
     PIPELINE.write_text(json.dumps({"model": best, "imgsz": imgsz, "selected_by": "val mAP@50",
                                     "conf": {CLASSES[c]: t for c, t in tuned.items()}}, indent=2) + "\n")
